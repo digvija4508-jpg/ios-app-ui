@@ -5,13 +5,11 @@ import {
   parseSampleRateFromMimeType,
   uint8ArrayToBase64,
   utf8BytesToString,
-  wrapPcmInWavBytes,
 } from './audioUtils';
 
 // Mirrored from nahiyandev/Conversation (src/lib/geminiLive.ts & src/lib/tools.ts)
 export const LIVE_MODEL = 'models/gemini-4-live';
 const FALLBACK_LIVE_MODEL = 'models/gemini-3.8-live';
-const TRANSCRIBE_MODEL = 'gemini-3.5-flash-lite';
 
 // Clear multilingual Gemini Live voice with strong Bengali (bn-BD) pronunciation
 export const GEMINI_VOICE_NAME = 'Aoede';
@@ -19,9 +17,7 @@ export const GEMINI_VOICE_NAME = 'Aoede';
 const GEMINI_LIVE_WS_URL =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent';
 
-const CONNECT_TIMEOUT_MS = 15000;
-const TURN_TIMEOUT_MS = 22000;
-const PCM_CHUNK_BYTES = 16000; // 0.5s of 16kHz 16-bit mono PCM
+const CONNECT_TIMEOUT_MS = 12000;
 
 function buildSystemInstruction(languageCode: string): string {
   const isBengali = languageCode.toLowerCase().startsWith('bn');
@@ -83,27 +79,21 @@ const MOBILE_FUNCTION_DECLARATIONS = [
   },
 ];
 
-export interface GeminiTurnResult {
-  wavBytes: Uint8Array | null;
-  transcript: string;
-  userTranscript: string;
-  emptySpeech?: boolean;
+export interface GeminiLiveStreamCallbacks {
+  onReady: (model: string) => void;
+  onAudioChunk: (pcmBytes: Uint8Array, sampleRate: number) => void;
+  onUserTranscript: (text: string) => void;
+  onModelTranscript: (text: string) => void;
+  onTurnComplete: () => void;
+  onInterrupted: () => void;
+  onError: (message: string) => void;
+  onClose: () => void;
 }
 
 interface ToolCallItem {
   id?: string;
   name?: string;
   args?: Record<string, unknown>;
-}
-
-interface PendingTurn {
-  pcmChunks: Uint8Array[];
-  sampleRate: number;
-  transcript: string;
-  userTranscript: string;
-  timeoutId: ReturnType<typeof setTimeout> | null;
-  resolve: (result: GeminiTurnResult) => void;
-  reject: (err: Error) => void;
 }
 
 async function decodeWsData(data: unknown): Promise<string> {
@@ -142,77 +132,6 @@ async function decodeWsData(data: unknown): Promise<string> {
     }
   }
   return '';
-}
-
-async function transcribeCompressedAudio(
-  apiKey: string,
-  audioBytes: Uint8Array,
-  mimeType: string,
-  languageCode: string
-): Promise<string> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${TRANSCRIBE_MODEL}:generateContent?key=${encodeURIComponent(
-    apiKey
-  )}`;
-
-  const isBengali = languageCode.toLowerCase().startsWith('bn');
-  const transcriptionPrompt = isBengali
-    ? 'The speaker is speaking Bengali (Bangla, language code bn-BD). Transcribe the spoken Bengali words verbatim in Bengali script (বাংলা) ONLY. Never transcribe into Spanish, Hindi (Devanagari), or English. Return ONLY the Bengali transcription text with no extra commentary. If there is only silence or background noise, return an empty string.'
-    : `The speaker is speaking language ${languageCode}. Transcribe the spoken words verbatim in ${languageCode} ONLY. Return ONLY the transcription text with no commentary. If there is only silence, return an empty string.`;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
-
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: uint8ArrayToBase64(audioBytes),
-                },
-              },
-              {
-                text: transcriptionPrompt,
-              },
-            ],
-          },
-        ],
-        generationConfig: {
-          temperature: 0,
-        },
-      }),
-    });
-
-    const json = (await response.json()) as {
-      error?: { message?: string };
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
-
-    if (!response.ok) {
-      throw new Error(
-        formatLiveError(
-          json.error?.message || `Audio transcription failed (${response.status}).`
-        )
-      );
-    }
-
-    const parts = json.candidates?.[0]?.content?.parts ?? [];
-    return parts
-      .map((p) => p.text ?? '')
-      .join(' ')
-      .trim();
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 async function executeMobileTool(
@@ -285,19 +204,24 @@ function formatLiveError(raw: string): string {
   return raw || 'Gemini Live connection error.';
 }
 
-export class GeminiLiveVoiceSession {
+export class GeminiLiveStreamingClient {
   private ws: WebSocket | null = null;
-  private isReady = false;
-  private activeApiKey = '';
-  private activeLanguageCode = DEFAULT_VOICE_LANGUAGE;
-  private activeModel = LIVE_MODEL;
-  private connectPromise: Promise<void> | null = null;
-  private pendingTurn: PendingTurn | null = null;
+  private ready = false;
+  private intentionallyClosed = false;
+  private callbacks: GeminiLiveStreamCallbacks | null = null;
+
+  isReady(): boolean {
+    return (
+      this.ready &&
+      this.ws !== null &&
+      this.ws.readyState === WebSocket.OPEN
+    );
+  }
 
   close(): void {
-    this.rejectPendingTurn(new Error('Voice session ended.'));
-    this.isReady = false;
-    this.connectPromise = null;
+    this.intentionallyClosed = true;
+    this.ready = false;
+    this.callbacks = null;
     if (this.ws) {
       const socket = this.ws;
       this.ws = null;
@@ -309,53 +233,10 @@ export class GeminiLiveVoiceSession {
     }
   }
 
-  private rejectPendingTurn(error: Error): void {
-    if (!this.pendingTurn) return;
-    const turn = this.pendingTurn;
-    this.pendingTurn = null;
-    if (turn.timeoutId !== null) {
-      clearTimeout(turn.timeoutId);
-    }
-    turn.reject(error);
-  }
-
-  private resolvePendingTurn(): void {
-    if (!this.pendingTurn) return;
-    const turn = this.pendingTurn;
-    this.pendingTurn = null;
-    if (turn.timeoutId !== null) {
-      clearTimeout(turn.timeoutId);
-    }
-    const wavBytes =
-      turn.pcmChunks.length > 0
-        ? wrapPcmInWavBytes(turn.pcmChunks, turn.sampleRate)
-        : null;
-    turn.resolve({
-      wavBytes,
-      transcript: turn.transcript.trim(),
-      userTranscript: turn.userTranscript.trim(),
-    });
-  }
-
-  private resetTurnTimeout(): void {
-    if (!this.pendingTurn) return;
-    const turn = this.pendingTurn;
-    if (turn.timeoutId !== null) {
-      clearTimeout(turn.timeoutId);
-    }
-    turn.timeoutId = setTimeout(() => {
-      this.rejectPendingTurn(
-        new Error(
-          'Timed out waiting for Gemini Live reply. Check your network and try again.'
-        )
-      );
-      this.close();
-    }, TURN_TIMEOUT_MS);
-  }
-
-  async ensureConnected(
+  async connect(
     apiKey: string,
-    languageCode = DEFAULT_VOICE_LANGUAGE
+    languageCode: string,
+    callbacks: GeminiLiveStreamCallbacks
   ): Promise<void> {
     const trimmedKey = apiKey.trim();
     const lang = languageCode.trim() || DEFAULT_VOICE_LANGUAGE;
@@ -363,58 +244,36 @@ export class GeminiLiveVoiceSession {
       throw new Error('Add your Gemini API key in Settings to enable live voice.');
     }
 
-    if (
-      this.ws &&
-      this.ws.readyState === WebSocket.OPEN &&
-      this.isReady &&
-      this.activeApiKey === trimmedKey &&
-      this.activeLanguageCode === lang
-    ) {
-      return;
-    }
-
-    if (
-      this.connectPromise &&
-      this.activeApiKey === trimmedKey &&
-      this.activeLanguageCode === lang
-    ) {
-      return this.connectPromise;
-    }
-
     this.close();
-    this.activeApiKey = trimmedKey;
-    this.activeLanguageCode = lang;
-
-    this.connectPromise = (async () => {
-      try {
-        await this.openWithModel(trimmedKey, LIVE_MODEL, lang, true);
-      } catch (primaryErr) {
-        const msg =
-          primaryErr instanceof Error ? primaryErr.message.toLowerCase() : '';
-        if (msg.includes('languagecode') || msg.includes('speechconfig') || msg.includes('1007')) {
-          // Retry same model with prebuilt voice + Bengali system instruction if languageCode is rejected
-          await this.openWithModel(trimmedKey, LIVE_MODEL, lang, false);
-        } else if (
-          msg.includes('not found') ||
-          msg.includes('1008') ||
-          msg.includes('not supported') ||
-          msg.includes('invalid argument')
-        ) {
-          await this.openWithModel(trimmedKey, FALLBACK_LIVE_MODEL, lang, true);
-        } else {
-          throw primaryErr;
-        }
-      }
-    })();
+    this.intentionallyClosed = false;
+    this.callbacks = callbacks;
 
     try {
-      await this.connectPromise;
-    } finally {
-      this.connectPromise = null;
+      await this.openWithOptions(trimmedKey, LIVE_MODEL, lang, true);
+    } catch (primaryErr) {
+      if (this.intentionallyClosed) return;
+      const msg =
+        primaryErr instanceof Error ? primaryErr.message.toLowerCase() : '';
+      if (
+        msg.includes('languagecode') ||
+        msg.includes('speechconfig') ||
+        msg.includes('1007')
+      ) {
+        await this.openWithOptions(trimmedKey, LIVE_MODEL, lang, false);
+      } else if (
+        msg.includes('not found') ||
+        msg.includes('1008') ||
+        msg.includes('not supported') ||
+        msg.includes('invalid argument')
+      ) {
+        await this.openWithOptions(trimmedKey, FALLBACK_LIVE_MODEL, lang, true);
+      } else {
+        throw primaryErr;
+      }
     }
   }
 
-  private openWithModel(
+  private openWithOptions(
     apiKey: string,
     model: string,
     languageCode: string,
@@ -425,8 +284,7 @@ export class GeminiLiveVoiceSession {
       const ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
-      this.activeModel = model;
-      this.isReady = false;
+      this.ready = false;
 
       let settled = false;
       const connectTimer = setTimeout(() => {
@@ -446,13 +304,13 @@ export class GeminiLiveVoiceSession {
         clearTimeout(connectTimer);
         if (this.ws === ws) {
           this.ws = null;
-          this.isReady = false;
+          this.ready = false;
         }
         reject(new Error(formatLiveError(errMsg)));
       };
 
       ws.onopen = () => {
-        if (this.ws !== ws) {
+        if (this.ws !== ws || this.intentionallyClosed) {
           ws.close();
           return;
         }
@@ -468,6 +326,8 @@ export class GeminiLiveVoiceSession {
           speechConfig.languageCode = languageCode;
         }
 
+        // Mirrors desktop nahiyandev/Conversation/src/lib/geminiLive.ts setup
+        // with fast server-side VAD (350ms silence) + Bengali (bn-BD) language lock
         ws.send(
           JSON.stringify({
             setup: {
@@ -486,13 +346,21 @@ export class GeminiLiveVoiceSession {
               ],
               inputAudioTranscription: {},
               outputAudioTranscription: {},
+              realtimeInputConfig: {
+                automaticActivityDetection: {
+                  startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+                  endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+                  silenceDurationMs: 350,
+                  prefixPaddingMs: 80,
+                },
+              },
             },
           })
         );
       };
 
       ws.onmessage = async (event) => {
-        if (this.ws !== ws) return;
+        if (this.ws !== ws || this.intentionallyClosed) return;
 
         let rawText = '';
         try {
@@ -505,7 +373,7 @@ export class GeminiLiveVoiceSession {
           if (!settled) {
             failConnect(message);
           } else {
-            this.rejectPendingTurn(new Error(message));
+            this.callbacks?.onError(message);
           }
           return;
         }
@@ -527,98 +395,84 @@ export class GeminiLiveVoiceSession {
           if (!settled) {
             failConnect(errMsg);
           } else {
-            this.rejectPendingTurn(new Error(errMsg));
+            this.callbacks?.onError(errMsg);
           }
           return;
         }
 
         if (msg.setupComplete !== undefined) {
-          this.isReady = true;
+          this.ready = true;
           if (!settled) {
             settled = true;
             clearTimeout(connectTimer);
+            this.callbacks?.onReady(model);
             resolve();
-          }
-          return;
-        }
-
-        const toolCall = msg.toolCall as
-          | { functionCalls?: ToolCallItem[] }
-          | undefined;
-        if (toolCall?.functionCalls?.length) {
-          this.resetTurnTimeout();
-          const functionResponses = await Promise.all(
-            toolCall.functionCalls.map(async (call) => {
-              const name = call.name ?? '';
-              const result = await executeMobileTool(name, call.args ?? {});
-              return {
-                id: call.id,
-                name,
-                response: result,
-              };
-            })
-          );
-          if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                toolResponse: {
-                  functionResponses,
-                },
-              })
-            );
           }
           return;
         }
 
         const serverContent = msg.serverContent as
           | {
+              interrupted?: boolean;
+              turnComplete?: boolean;
+              inputTranscription?: { text?: string };
+              outputTranscription?: { text?: string };
               modelTurn?: {
                 parts?: Array<{
                   text?: string;
                   inlineData?: { mimeType?: string; data?: string };
                 }>;
               };
-              inputTranscription?: { text?: string };
-              outputTranscription?: { text?: string };
-              turnComplete?: boolean;
             }
           | undefined;
 
-        if (serverContent && this.pendingTurn) {
-          this.resetTurnTimeout();
-
-          if (serverContent.inputTranscription?.text) {
-            this.pendingTurn.userTranscript +=
-              serverContent.inputTranscription.text;
-          }
-
-          if (serverContent.outputTranscription?.text) {
-            this.pendingTurn.transcript +=
-              serverContent.outputTranscription.text;
+        if (serverContent) {
+          if (serverContent.interrupted) {
+            this.callbacks?.onInterrupted();
           }
 
           const parts = serverContent.modelTurn?.parts ?? [];
           for (const part of parts) {
-            if (part.text) {
-              this.pendingTurn.transcript += part.text;
-            }
             if (part.inlineData?.data) {
-              this.pendingTurn.sampleRate = parseSampleRateFromMimeType(
+              const rate = parseSampleRateFromMimeType(
                 part.inlineData.mimeType
               );
-              this.pendingTurn.pcmChunks.push(
-                base64ToUint8Array(part.inlineData.data)
+              this.callbacks?.onAudioChunk(
+                base64ToUint8Array(part.inlineData.data),
+                rate
               );
+            } else if (part.text) {
+              this.callbacks?.onModelTranscript(part.text);
             }
           }
 
-          if (serverContent.turnComplete) {
-            this.resolvePendingTurn();
+          if (serverContent.inputTranscription?.text) {
+            this.callbacks?.onUserTranscript(
+              serverContent.inputTranscription.text
+            );
           }
+
+          if (serverContent.outputTranscription?.text) {
+            this.callbacks?.onModelTranscript(
+              serverContent.outputTranscription.text
+            );
+          }
+
+          if (serverContent.turnComplete) {
+            this.callbacks?.onTurnComplete();
+          }
+        }
+
+        const toolCall = msg.toolCall as
+          | { functionCalls?: ToolCallItem[] }
+          | undefined;
+        if (toolCall?.functionCalls?.length) {
+          void this.handleToolCalls(ws, toolCall.functionCalls);
         }
       };
 
       ws.onerror = (event) => {
+        if (this.intentionallyClosed) return;
         const errEvent = event as { message?: string };
         const errMsg = formatLiveError(
           errEvent?.message ||
@@ -627,7 +481,7 @@ export class GeminiLiveVoiceSession {
         if (!settled) {
           failConnect(errMsg);
         } else {
-          this.rejectPendingTurn(new Error(errMsg));
+          this.callbacks?.onError(errMsg);
         }
       };
 
@@ -635,8 +489,9 @@ export class GeminiLiveVoiceSession {
         const wasCurrent = this.ws === ws;
         if (wasCurrent) {
           this.ws = null;
-          this.isReady = false;
+          this.ready = false;
         }
+        if (this.intentionallyClosed) return;
 
         if (!settled) {
           failConnect(
@@ -647,131 +502,81 @@ export class GeminiLiveVoiceSession {
           return;
         }
 
-        if (this.pendingTurn) {
-          if (
-            this.pendingTurn.pcmChunks.length > 0 ||
-            this.pendingTurn.transcript.length > 0
-          ) {
-            this.resolvePendingTurn();
-          } else {
-            this.rejectPendingTurn(
-              new Error(
-                formatLiveError(
-                  event.reason ||
-                    `Gemini Live closed before replying (code ${event.code}).`
-                )
-              )
-            );
-          }
+        if (event.code !== 1000 && event.reason) {
+          this.callbacks?.onError(
+            formatLiveError(`Gemini Live closed (${event.code}): ${event.reason}`)
+          );
         }
+        this.callbacks?.onClose();
       };
     });
   }
 
-  async sendAudioTurn(
-    apiKey: string,
-    audioBytes: Uint8Array,
-    mimeType: string,
-    isRawPcm: boolean,
-    languageCode = DEFAULT_VOICE_LANGUAGE,
-    onUserTranscript?: (text: string) => void
-  ): Promise<GeminiTurnResult> {
-    const lang = languageCode.trim() || DEFAULT_VOICE_LANGUAGE;
-    let transcribedText = '';
-
-    // On Android (audio/mp4 AAC), transcribe explicitly in Bengali (bn-BD) first,
-    // then send into the live Gemini audio session.
-    if (!isRawPcm) {
-      transcribedText = await transcribeCompressedAudio(
-        apiKey.trim(),
-        audioBytes,
-        mimeType,
-        lang
-      );
-      if (!transcribedText) {
+  private async handleToolCalls(
+    ws: WebSocket,
+    functionCalls: ToolCallItem[]
+  ): Promise<void> {
+    const functionResponses = await Promise.all(
+      functionCalls.map(async (call) => {
+        const name = call.name ?? '';
+        const result = await executeMobileTool(name, call.args ?? {});
         return {
-          wavBytes: null,
-          transcript: '',
-          userTranscript: '',
-          emptySpeech: true,
+          id: call.id,
+          name,
+          response: result,
         };
-      }
-      onUserTranscript?.(transcribedText);
-    }
+      })
+    );
 
-    await this.ensureConnected(apiKey, lang);
-
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      throw new Error('Gemini Live session is not connected.');
-    }
-
-    const ws = this.ws;
-
-    return new Promise<GeminiTurnResult>((resolve, reject) => {
-      this.rejectPendingTurn(new Error('Interrupted by a new turn.'));
-
-      this.pendingTurn = {
-        pcmChunks: [],
-        sampleRate: 24000,
-        transcript: '',
-        userTranscript: transcribedText,
-        timeoutId: null,
-        resolve,
-        reject,
-      };
-      this.resetTurnTimeout();
-
+    if (
+      this.ws === ws &&
+      !this.intentionallyClosed &&
+      ws.readyState === WebSocket.OPEN
+    ) {
       try {
-        if (isRawPcm) {
-          for (
-            let offset = 0;
-            offset < audioBytes.length;
-            offset += PCM_CHUNK_BYTES
-          ) {
-            const slice = audioBytes.subarray(
-              offset,
-              Math.min(offset + PCM_CHUNK_BYTES, audioBytes.length)
-            );
-            ws.send(
-              JSON.stringify({
-                realtimeInput: {
-                  audio: {
-                    mimeType,
-                    data: uint8ArrayToBase64(slice),
-                  },
-                },
-              })
-            );
-          }
-          ws.send(
-            JSON.stringify({
-              realtimeInput: {
-                audioStreamEnd: true,
-              },
-            })
-          );
-        } else {
-          ws.send(
-            JSON.stringify({
-              clientContent: {
-                turns: [
-                  {
-                    role: 'user',
-                    parts: [{ text: transcribedText }],
-                  },
-                ],
-                turnComplete: true,
-              },
-            })
-          );
-        }
-      } catch (err) {
-        this.rejectPendingTurn(
-          err instanceof Error
-            ? err
-            : new Error('Failed to send audio to Gemini Live.')
+        ws.send(
+          JSON.stringify({
+            toolResponse: {
+              functionResponses,
+            },
+          })
         );
+      } catch {
+        // Ignore send errors while closing
       }
-    });
+    }
+  }
+
+  sendPcmChunk(pcm16kBytes: Uint8Array): void {
+    if (!this.isReady() || pcm16kBytes.length === 0) return;
+    try {
+      this.ws!.send(
+        JSON.stringify({
+          realtimeInput: {
+            audio: {
+              mimeType: 'audio/pcm;rate=16000',
+              data: uint8ArrayToBase64(pcm16kBytes),
+            },
+          },
+        })
+      );
+    } catch {
+      // Ignore send errors while socket is closing
+    }
+  }
+
+  sendAudioStreamEnd(): void {
+    if (!this.isReady()) return;
+    try {
+      this.ws!.send(
+        JSON.stringify({
+          realtimeInput: {
+            audioStreamEnd: true,
+          },
+        })
+      );
+    } catch {
+      // Ignore send errors while socket is closing
+    }
   }
 }

@@ -91,58 +91,83 @@ export function utf8BytesToString(bytes: Uint8Array): string {
   return out;
 }
 
-export async function readUriAsUint8Array(uri: string): Promise<Uint8Array> {
-  if (Platform.OS !== 'web') {
-    const file = new File(uri);
-    return await file.bytes();
+/**
+ * Downsamples raw Int16 PCM from any hardware sampleRate/channels to 16kHz mono Int16 LE,
+ * and computes normalized RMS energy (0.0 - 1.0) for real-time metering & speech detection.
+ */
+export function normalizeInt16PcmTo16kMono(
+  data: ArrayBuffer,
+  sampleRate: number,
+  channels: number
+): { pcmBytes: Uint8Array; rms: number } {
+  const safeChannels = Math.max(1, channels || 1);
+  const safeRate = sampleRate > 0 ? sampleRate : 16000;
+  const input = new Int16Array(data);
+  const frameCount = Math.floor(input.length / safeChannels);
+
+  if (frameCount === 0) {
+    return { pcmBytes: new Uint8Array(0), rms: 0 };
   }
-  const response = await fetch(uri);
-  const buffer = await response.arrayBuffer();
-  return new Uint8Array(buffer);
+
+  if (safeRate === 16000 && safeChannels === 1) {
+    let sumSq = 0;
+    for (let i = 0; i < input.length; i++) {
+      const s = input[i] / 32768;
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / input.length);
+    return {
+      pcmBytes: new Uint8Array(data, 0, input.length * 2),
+      rms,
+    };
+  }
+
+  const ratio = safeRate / 16000;
+  const outLength = Math.max(1, Math.floor(frameCount / ratio));
+  const outSamples = new Int16Array(outLength);
+
+  let sumSq = 0;
+  for (let outIdx = 0; outIdx < outLength; outIdx++) {
+    const startFrame = Math.floor(outIdx * ratio);
+    const endFrame = Math.min(
+      frameCount,
+      Math.max(startFrame + 1, Math.floor((outIdx + 1) * ratio))
+    );
+
+    let acc = 0;
+    let count = 0;
+    for (let f = startFrame; f < endFrame; f++) {
+      let frameSum = 0;
+      const base = f * safeChannels;
+      for (let ch = 0; ch < safeChannels; ch++) {
+        frameSum += input[base + ch];
+      }
+      acc += frameSum / safeChannels;
+      count++;
+    }
+
+    const sample = Math.max(-32768, Math.min(32767, Math.round(acc / count)));
+    outSamples[outIdx] = sample;
+    const norm = sample / 32768;
+    sumSq += norm * norm;
+  }
+
+  const rms = Math.sqrt(sumSq / outLength);
+  return {
+    pcmBytes: new Uint8Array(outSamples.buffer),
+    rms,
+  };
 }
 
-/**
- * If bytes represent a RIFF/WAVE file, extract raw PCM payload; otherwise return as-is.
- */
-export function extractPcmFromWav(bytes: Uint8Array): {
-  isWav: boolean;
-  pcmBytes: Uint8Array;
-} {
-  if (
-    bytes.length < 44 ||
-    bytes[0] !== 0x52 || // R
-    bytes[1] !== 0x49 || // I
-    bytes[2] !== 0x46 || // F
-    bytes[3] !== 0x46 || // F
-    bytes[8] !== 0x57 || // W
-    bytes[9] !== 0x41 || // A
-    bytes[10] !== 0x56 || // V
-    bytes[11] !== 0x45 // E
-  ) {
-    return { isWav: false, pcmBytes: bytes };
+export function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
+  const total = chunks.reduce((sum, c) => sum + c.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
   }
-
-  let offset = 12;
-  while (offset + 8 <= bytes.length) {
-    const id0 = bytes[offset];
-    const id1 = bytes[offset + 1];
-    const id2 = bytes[offset + 2];
-    const id3 = bytes[offset + 3];
-    const chunkSize =
-      bytes[offset + 4] |
-      (bytes[offset + 5] << 8) |
-      (bytes[offset + 6] << 16) |
-      (bytes[offset + 7] << 24);
-
-    if (id0 === 0x64 && id1 === 0x61 && id2 === 0x74 && id3 === 0x61) {
-      const dataStart = offset + 8;
-      const dataEnd = Math.min(bytes.length, dataStart + Math.max(0, chunkSize));
-      return { isWav: true, pcmBytes: bytes.slice(dataStart, dataEnd) };
-    }
-    offset += 8 + Math.max(0, chunkSize);
-  }
-
-  return { isWav: true, pcmBytes: bytes.slice(44) };
+  return out;
 }
 
 export function wrapPcmInWavBytes(
@@ -187,15 +212,36 @@ export function wrapPcmInWavBytes(
   return wavBuffer;
 }
 
-export async function writeWavToPlayableUri(
-  wavBytes: Uint8Array
-): Promise<string> {
+let segmentCounter = 0;
+
+export function writeWavSegmentSync(wavBytes: Uint8Array): {
+  uri: string;
+  cleanup: () => void;
+} {
   if (Platform.OS === 'web') {
-    return `data:audio/wav;base64,${uint8ArrayToBase64(wavBytes)}`;
+    return {
+      uri: `data:audio/wav;base64,${uint8ArrayToBase64(wavBytes)}`,
+      cleanup: () => {},
+    };
   }
-  const outFile = new File(Paths.cache, `overwork-reply-${Date.now()}.wav`);
-  await outFile.write(wavBytes);
-  return outFile.uri;
+  segmentCounter += 1;
+  const outFile = new File(
+    Paths.cache,
+    `overwork-stream-${Date.now()}-${segmentCounter}.wav`
+  );
+  outFile.writeSync(wavBytes);
+  return {
+    uri: outFile.uri,
+    cleanup: () => {
+      try {
+        if (outFile.exists) {
+          outFile.delete();
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+    },
+  };
 }
 
 export function parseSampleRateFromMimeType(mimeType?: string): number {
