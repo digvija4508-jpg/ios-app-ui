@@ -35,34 +35,57 @@ type VoiceState = 'idle' | 'listening' | 'thinking' | 'speaking';
 // Strict single-turn state machine: one finished user sentence = exactly one reply
 type TurnPhase =
   | 'inactive'
+  | 'calibrating'
   | 'waiting_for_speech'
   | 'user_speaking'
   | 'awaiting_reply'
   | 'ai_speaking';
 
 const BAR_COUNT = 7;
-const BAR_WEIGHTS = [0.55, 0.78, 0.92, 1.0, 0.92, 0.78, 0.55];
+const BAR_WEIGHTS = [0.5, 0.74, 0.92, 1.0, 0.92, 0.74, 0.5];
 
 // Streaming chunk sizes:
 // Input: ~100ms of 16kHz 16-bit mono PCM (3200 bytes) streamed live while speaking
 const MIC_SEND_CHUNK_BYTES = 3200;
-// Pre-speech rolling ring buffer (~600ms @ 16kHz Int16 mono = 19200 bytes) so first syllables are never clipped
-const PRE_SPEECH_RING_MAX_BYTES = 19200;
-// Output: start playback as soon as first ~0.30s (14.4KB @ 24kHz) arrives, then queue ~0.75s segments gaplessly
+// Rolling pre-speech ring buffer (~650ms @ 16kHz Int16 mono = 20800 bytes) so first syllables are never clipped
+const PRE_SPEECH_RING_MAX_BYTES = 20800;
+// Output: start playback immediately on first ~0.30s (14.4KB @ 24kHz), queue ~0.75s segments gaplessly
 const FIRST_PLAYBACK_BYTES = 14400;
 const NEXT_PLAYBACK_BYTES = 36000;
 
-// Turn-taking thresholds (Noise gate + balanced end-of-speech):
-// - Noise gate ignores background noise, taps, coughs, and breaths
-// - Requires >= 500ms of sustained real speech before opening a turn
-// - Requires 1150ms (1.15s) of continuous silence before ending the turn
-const SPEECH_START_RMS = 0.032;
-const SILENCE_RMS = 0.02;
+// Calibrated ambient noise-floor & turn-taking thresholds:
+const CALIBRATION_DURATION_MS = 950;
+const MIN_NOISE_FLOOR = 0.004;
+const MAX_NOISE_FLOOR = 0.12;
+const NOISE_FLOOR_EMA_ALPHA = 0.04;
+
+// Speech must exceed calibrated floor by at least 2.4x (and +0.018) for >= 500ms
+const SPEECH_START_MULTIPLIER = 2.4;
+const SPEECH_START_MARGIN = 0.018;
+const SPEECH_START_MIN_ABS = 0.022;
 const MIN_SPEECH_DURATION_MS = 500;
 const CANDIDATE_DIP_GRACE_MS = 140;
+
+// Silence is below calibrated floor * 1.55 (+0.009) held steadily for 1.15s
+// Brief noise spikes (< 160ms) during silence do NOT reset the silence timer
+const SILENCE_MULTIPLIER = 1.55;
+const SILENCE_MARGIN = 0.009;
+const SILENCE_MIN_ABS = 0.013;
 const END_OF_SPEECH_SILENCE_MS = 1150;
+const SILENCE_RESUME_MIN_MS = 160;
+
+// Safety nets: never stay stuck on Listening, never re-trigger on speaker echo
+const MAX_USER_TURN_MS = 30000;
 const POST_SPEAK_COOLDOWN_MS = 350;
 const REPLY_TIMEOUT_MS = 18000;
+
+function computeCalibratedFloor(samples: number[]): number {
+  if (samples.length === 0) return 0.012;
+  const sorted = [...samples].sort((a, b) => a - b);
+  // 40th percentile ignores transient clicks/speech during calibration while accurately capturing fan/room hum
+  const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.4));
+  return Math.max(MIN_NOISE_FLOOR, Math.min(MAX_NOISE_FLOOR, sorted[idx]));
+}
 
 export default function VoiceScreen() {
   const { colors } = useTheme();
@@ -85,24 +108,32 @@ export default function VoiceScreen() {
     new GeminiLiveStreamingClient()
   );
 
-  // Client-side VAD + noise gate + rolling pre-speech buffer refs
+  // Calibrated noise-floor & client-side VAD refs
+  const calibrationStartedAtRef = useRef<number>(0);
+  const calibrationSamplesRef = useRef<number[]>([]);
+  const noiseFloorRef = useRef<number>(0.012);
+  const activeSpeechRmsRef = useRef<number>(0.05);
+
   const preSpeechRingRef = useRef<Uint8Array[]>([]);
-  const preSpeechRingBytesRef = useRef(0);
+  const preSpeechRingBytesRef = useRef<number>(0);
   const micSendQueueRef = useRef<Uint8Array[]>([]);
-  const micSendQueueBytesRef = useRef(0);
+  const micSendQueueBytesRef = useRef<number>(0);
+
   const candidateSpeechStartRef = useRef<number | null>(null);
   const candidateLastLoudRef = useRef<number>(0);
+  const userTurnStartedAtRef = useRef<number>(0);
   const silenceStartedAtRef = useRef<number | null>(null);
+  const resumeLoudStartRef = useRef<number | null>(null);
   const cooldownUntilRef = useRef<number>(0);
   const lastMeterUiUpdateRef = useRef<number>(0);
   const replyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Streaming audio output queue (plays immediately on first chunk, never interrupted mid-reply)
+  // Streaming audio output queue (plays immediately on first chunk, completes fully without interruption)
   const outPcmQueueRef = useRef<Uint8Array[]>([]);
-  const outPcmBytesRef = useRef(0);
-  const outSampleRateRef = useRef(24000);
-  const segmentsQueuedInTurnRef = useRef(0);
-  const turnCompleteReceivedRef = useRef(false);
+  const outPcmBytesRef = useRef<number>(0);
+  const outSampleRateRef = useRef<number>(24000);
+  const segmentsQueuedInTurnRef = useRef<number>(0);
+  const turnCompleteReceivedRef = useRef<boolean>(false);
   const segmentCleanupsRef = useRef<Array<() => void>>([]);
 
   const playlist = useAudioPlaylist({
@@ -112,8 +143,9 @@ export default function VoiceScreen() {
   });
   const playlistStatus = useAudioPlaylistStatus(playlist);
 
+  const orbScale = useRef(new Animated.Value(1)).current;
   const bars = useRef(
-    Array.from({ length: BAR_COUNT }, () => new Animated.Value(0.22))
+    Array.from({ length: BAR_COUNT }, () => new Animated.Value(0.2))
   ).current;
 
   const setUiState = useCallback((next: VoiceState) => {
@@ -129,39 +161,75 @@ export default function VoiceScreen() {
     }
   }, []);
 
-  const resetBars = useCallback(() => {
+  const resetVisuals = useCallback(() => {
+    Animated.timing(orbScale, {
+      toValue: 1,
+      duration: 180,
+      useNativeDriver: true,
+    }).start();
     bars.forEach((bar) => {
       Animated.timing(bar, {
-        toValue: 0.22,
-        duration: 140,
+        toValue: 0.2,
+        duration: 150,
         useNativeDriver: true,
       }).start();
     });
-  }, [bars]);
+  }, [bars, orbScale]);
 
-  const animateBarsFromRms = useCallback(
-    (rms: number) => {
+  const animateFromSpeechRms = useCallback(
+    (rms: number, floor: number) => {
       const now = Date.now();
       if (now - lastMeterUiUpdateRef.current < 65) return;
       lastMeterUiUpdateRef.current = now;
 
-      // Apply noise gate visually too so quiet room noise stays calm
-      const gated = rms < SILENCE_RMS ? 0 : rms - SILENCE_RMS;
-      const normalized = Math.max(0.18, Math.min(1, 0.18 + gated * 5.8));
+      const aboveFloor = Math.max(0, rms - floor * 1.35);
+      const level = Math.max(0, Math.min(1, aboveFloor * 7.0));
+
+      Animated.timing(orbScale, {
+        toValue: 1 + level * 0.14,
+        duration: 80,
+        useNativeDriver: true,
+      }).start();
+
       bars.forEach((bar, idx) => {
         const target = Math.max(
-          0.18,
-          Math.min(1, normalized * BAR_WEIGHTS[idx])
+          0.2,
+          Math.min(1, 0.2 + level * 0.8 * BAR_WEIGHTS[idx])
         );
         Animated.timing(bar, {
           toValue: target,
-          duration: 70,
+          duration: 75,
           useNativeDriver: true,
         }).start();
       });
     },
-    [bars]
+    [bars, orbScale]
   );
+
+  // Subtle breathing pulse while AI is speaking or thinking
+  useEffect(() => {
+    if (voiceState !== 'speaking' && voiceState !== 'thinking') {
+      return;
+    }
+    const pulse = Animated.loop(
+      Animated.sequence([
+        Animated.timing(orbScale, {
+          toValue: voiceState === 'speaking' ? 1.09 : 1.04,
+          duration: voiceState === 'speaking' ? 520 : 750,
+          useNativeDriver: true,
+        }),
+        Animated.timing(orbScale, {
+          toValue: 0.97,
+          duration: voiceState === 'speaking' ? 520 : 750,
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    pulse.start();
+    return () => {
+      pulse.stop();
+    };
+  }, [voiceState, orbScale]);
 
   const resetMicBuffers = useCallback(() => {
     preSpeechRingRef.current = [];
@@ -170,7 +238,9 @@ export default function VoiceScreen() {
     micSendQueueBytesRef.current = 0;
     candidateSpeechStartRef.current = null;
     candidateLastLoudRef.current = 0;
+    userTurnStartedAtRef.current = 0;
     silenceStartedAtRef.current = null;
+    resumeLoudStartRef.current = null;
   }, []);
 
   const clearOutputPlayback = useCallback(() => {
@@ -196,7 +266,6 @@ export default function VoiceScreen() {
   const finishUserTurnAndRequestReply = useCallback(() => {
     if (turnPhaseRef.current !== 'user_speaking') return;
 
-    // Flush any remaining PCM bytes before signaling activityEnd
     if (micSendQueueBytesRef.current > 0) {
       const merged = concatUint8Arrays(micSendQueueRef.current);
       micSendQueueRef.current = [];
@@ -206,23 +275,22 @@ export default function VoiceScreen() {
 
     resetMicBuffers();
     turnPhaseRef.current = 'awaiting_reply';
-    resetBars();
+    resetVisuals();
     setUiState('thinking');
 
     clientRef.current.sendActivityEnd();
 
-    // Safety guard so we never get stuck in "Thinking..." if network drops
     clearReplyTimeout();
     replyTimeoutRef.current = setTimeout(() => {
       if (turnPhaseRef.current === 'awaiting_reply' && sessionActiveRef.current) {
         turnPhaseRef.current = 'waiting_for_speech';
         setUiState('listening');
         if (mountedRef.current) {
-          setErrorMessage('No reply received from Gemini Live. Please speak again.');
+          setErrorMessage('No reply received from Gemini Live. Try speaking again.');
         }
       }
     }, REPLY_TIMEOUT_MS);
-  }, [clearReplyTimeout, resetBars, resetMicBuffers, setUiState]);
+  }, [clearReplyTimeout, resetMicBuffers, resetVisuals, setUiState]);
 
   const flushOutputSegment = useCallback(
     (force: boolean) => {
@@ -253,7 +321,6 @@ export default function VoiceScreen() {
       if (wasFirst) {
         clearReplyTimeout();
         turnPhaseRef.current = 'ai_speaking';
-        resetBars();
         setUiState('speaking');
       }
 
@@ -275,17 +342,21 @@ export default function VoiceScreen() {
         }
       }
     },
-    [clearReplyTimeout, playlist, resetBars, setUiState]
+    [clearReplyTimeout, playlist, setUiState]
   );
 
-  // Real-time 16kHz mono PCM mic handler with strict noise gate & 1.15s end-of-speech window
+  // Real-time 16kHz mono PCM mic handler with calibrated ambient floor + 30s safety net
   const handleMicBuffer = useCallback(
     (buffer: AudioStreamBuffer) => {
       if (!sessionActiveRef.current || !clientRef.current.isReady()) return;
 
       const phase = turnPhaseRef.current;
-      // Strict one-turn = one-reply lock: ignore ALL mic audio while thinking or AI is speaking
-      if (phase !== 'waiting_for_speech' && phase !== 'user_speaking') {
+      // Strict one-turn = one-reply lock: ignore all mic input while thinking or AI is speaking
+      if (
+        phase !== 'calibrating' &&
+        phase !== 'waiting_for_speech' &&
+        phase !== 'user_speaking'
+      ) {
         return;
       }
 
@@ -301,10 +372,8 @@ export default function VoiceScreen() {
       );
       if (pcmBytes.length === 0) return;
 
-      animateBarsFromRms(rms);
-
-      if (phase === 'waiting_for_speech') {
-        // Maintain rolling 600ms pre-speech ring buffer locally (nothing sent to Gemini yet)
+      // Helper to append to rolling 650ms pre-speech ring buffer
+      const pushPreSpeech = () => {
         preSpeechRingRef.current.push(pcmBytes);
         preSpeechRingBytesRef.current += pcmBytes.length;
         while (
@@ -314,17 +383,63 @@ export default function VoiceScreen() {
           const dropped = preSpeechRingRef.current.shift()!;
           preSpeechRingBytesRef.current -= dropped.length;
         }
+      };
 
-        if (rms >= SPEECH_START_RMS) {
+      // Phase 1: ~950ms ambient noise-floor calibration at session start
+      if (phase === 'calibrating') {
+        calibrationSamplesRef.current.push(rms);
+        pushPreSpeech();
+        if (now - calibrationStartedAtRef.current >= CALIBRATION_DURATION_MS) {
+          noiseFloorRef.current = computeCalibratedFloor(
+            calibrationSamplesRef.current
+          );
+          calibrationSamplesRef.current = [];
+          turnPhaseRef.current = 'waiting_for_speech';
+        }
+        return;
+      }
+
+      const floor = noiseFloorRef.current;
+      const speechStartThreshold = Math.max(
+        floor * SPEECH_START_MULTIPLIER,
+        floor + SPEECH_START_MARGIN,
+        SPEECH_START_MIN_ABS
+      );
+      const silenceThreshold = Math.max(
+        floor * SILENCE_MULTIPLIER,
+        floor + SILENCE_MARGIN,
+        SILENCE_MIN_ABS
+      );
+
+      animateFromSpeechRms(rms, floor);
+
+      // Phase 2: waiting for sustained real speech (>= 500ms clearly above calibrated floor)
+      if (phase === 'waiting_for_speech') {
+        pushPreSpeech();
+
+        // Slowly adapt noise floor when ambient room noise changes (only below speech threshold)
+        if (rms < speechStartThreshold && candidateSpeechStartRef.current === null) {
+          noiseFloorRef.current = Math.max(
+            MIN_NOISE_FLOOR,
+            Math.min(
+              MAX_NOISE_FLOOR,
+              floor * (1 - NOISE_FLOOR_EMA_ALPHA) + rms * NOISE_FLOOR_EMA_ALPHA
+            )
+          );
+        }
+
+        if (rms >= speechStartThreshold) {
           if (candidateSpeechStartRef.current === null) {
             candidateSpeechStartRef.current = now;
           }
           candidateLastLoudRef.current = now;
 
-          // Only open a real turn once sustained speech exceeds 500ms
           if (now - candidateSpeechStartRef.current >= MIN_SPEECH_DURATION_MS) {
             turnPhaseRef.current = 'user_speaking';
+            userTurnStartedAtRef.current = now;
+            activeSpeechRmsRef.current = rms;
             silenceStartedAtRef.current = null;
+            resumeLoudStartRef.current = null;
             candidateSpeechStartRef.current = null;
 
             if (mountedRef.current) {
@@ -333,7 +448,7 @@ export default function VoiceScreen() {
               setReplyTranscript(null);
             }
 
-            // Signal activityStart + flush pre-speech buffer so start of sentence is intact
+            // Open live Gemini turn and stream rolling pre-speech buffer so start is never clipped
             clientRef.current.sendActivityStart();
             if (preSpeechRingBytesRef.current > 0) {
               const preAudio = concatUint8Arrays(preSpeechRingRef.current);
@@ -357,13 +472,13 @@ export default function VoiceScreen() {
           candidateSpeechStartRef.current !== null &&
           now - candidateLastLoudRef.current > CANDIDATE_DIP_GRACE_MS
         ) {
-          // Short tap, cough, or breath under 500ms -> completely ignored
+          // Short tap, cough, or breath (< 500ms) -> ignored completely
           candidateSpeechStartRef.current = null;
         }
         return;
       }
 
-      // phase === 'user_speaking': stream 100ms 16kHz PCM chunks live while user speaks
+      // Phase 3: user_speaking — stream 100ms 16kHz PCM chunks live while speaking
       micSendQueueRef.current.push(pcmBytes);
       micSendQueueBytesRef.current += pcmBytes.length;
       if (micSendQueueBytesRef.current >= MIC_SEND_CHUNK_BYTES) {
@@ -373,10 +488,34 @@ export default function VoiceScreen() {
         clientRef.current.sendPcmChunk(merged);
       }
 
-      // Balanced end-of-speech: require 1.15s of continuous silence so mid-sentence pauses never cut off
-      if (rms >= SILENCE_RMS) {
-        silenceStartedAtRef.current = null;
+      // 30-second safety net: never stay stuck on Listening indefinitely
+      if (now - userTurnStartedAtRef.current >= MAX_USER_TURN_MS) {
+        finishUserTurnAndRequestReply();
+        return;
+      }
+
+      // Dynamic end-of-speech threshold anchored above calibrated ambient noise floor
+      const effectiveSilenceThreshold = Math.max(
+        silenceThreshold,
+        Math.min(speechStartThreshold * 0.85, activeSpeechRmsRef.current * 0.35)
+      );
+
+      if (rms >= effectiveSilenceThreshold) {
+        activeSpeechRmsRef.current =
+          activeSpeechRmsRef.current * 0.9 + rms * 0.1;
+
+        if (silenceStartedAtRef.current !== null) {
+          // Require sustained voice (>= 160ms) to cancel an in-progress silence countdown
+          // so a brief tap or click in the room does not reset end-of-speech!
+          if (resumeLoudStartRef.current === null) {
+            resumeLoudStartRef.current = now;
+          } else if (now - resumeLoudStartRef.current >= SILENCE_RESUME_MIN_MS) {
+            silenceStartedAtRef.current = null;
+            resumeLoudStartRef.current = null;
+          }
+        }
       } else {
+        resumeLoudStartRef.current = null;
         if (silenceStartedAtRef.current === null) {
           silenceStartedAtRef.current = now;
         } else if (now - silenceStartedAtRef.current >= END_OF_SPEECH_SILENCE_MS) {
@@ -384,7 +523,7 @@ export default function VoiceScreen() {
         }
       }
     },
-    [animateBarsFromRms, finishUserTurnAndRequestReply]
+    [animateFromSpeechRms, finishUserTurnAndRequestReply]
   );
 
   const { stream } = useAudioStream({
@@ -397,6 +536,7 @@ export default function VoiceScreen() {
   const stopLiveSession = useCallback(() => {
     sessionActiveRef.current = false;
     turnPhaseRef.current = 'inactive';
+    calibrationSamplesRef.current = [];
     clearReplyTimeout();
     resetMicBuffers();
 
@@ -408,9 +548,16 @@ export default function VoiceScreen() {
 
     clientRef.current.close();
     clearOutputPlayback();
-    resetBars();
+    resetVisuals();
     setUiState('idle');
-  }, [clearReplyTimeout, resetMicBuffers, stream, clearOutputPlayback, resetBars, setUiState]);
+  }, [
+    clearReplyTimeout,
+    resetMicBuffers,
+    stream,
+    clearOutputPlayback,
+    resetVisuals,
+    setUiState,
+  ]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -434,7 +581,7 @@ export default function VoiceScreen() {
     };
   }, [clearReplyTimeout, stream, clearOutputPlayback]);
 
-  // Let the single reply finish playing fully before listening for the next sentence
+  // Let the single reply play completely before returning to Listening
   useEffect(() => {
     if (voiceState !== 'speaking') return;
     if (!turnCompleteReceivedRef.current) return;
@@ -452,13 +599,14 @@ export default function VoiceScreen() {
     if (finishedAll) {
       clearOutputPlayback();
       resetMicBuffers();
-      // Brief cooldown so residual speaker echo never triggers a false speech start
       cooldownUntilRef.current = Date.now() + POST_SPEAK_COOLDOWN_MS;
       if (sessionActiveRef.current && clientRef.current.isReady()) {
         turnPhaseRef.current = 'waiting_for_speech';
+        resetVisuals();
         setUiState('listening');
       } else {
         turnPhaseRef.current = 'inactive';
+        resetVisuals();
         setUiState('idle');
       }
     }
@@ -471,6 +619,7 @@ export default function VoiceScreen() {
     playlistStatus.currentTime,
     clearOutputPlayback,
     resetMicBuffers,
+    resetVisuals,
     setUiState,
   ]);
 
@@ -480,7 +629,7 @@ export default function VoiceScreen() {
     setReplyTranscript(null);
 
     if (!geminiApiKey.trim()) {
-      setErrorMessage('Add your Gemini API key in Settings to enable live voice.');
+      setErrorMessage('Add your Gemini API key in Settings to enable live voice');
       return;
     }
 
@@ -500,6 +649,7 @@ export default function VoiceScreen() {
     try {
       clearOutputPlayback();
       resetMicBuffers();
+      calibrationSamplesRef.current = [];
       sessionActiveRef.current = true;
       turnPhaseRef.current = 'inactive';
 
@@ -515,7 +665,6 @@ export default function VoiceScreen() {
         onReady: () => {},
         onAudioChunk: (pcmBytes, sampleRate) => {
           if (!sessionActiveRef.current) return;
-          // Accept audio strictly for the current active reply turn
           if (
             turnPhaseRef.current !== 'awaiting_reply' &&
             turnPhaseRef.current !== 'ai_speaking'
@@ -551,7 +700,6 @@ export default function VoiceScreen() {
           turnCompleteReceivedRef.current = true;
           flushOutputSegment(true);
           if (segmentsQueuedInTurnRef.current === 0) {
-            // Model finished with no audio payload; return cleanly to listening
             resetMicBuffers();
             turnPhaseRef.current = 'waiting_for_speech';
             setUiState('listening');
@@ -572,8 +720,10 @@ export default function VoiceScreen() {
 
       if (!sessionActiveRef.current) return;
 
+      calibrationStartedAtRef.current = Date.now();
+      calibrationSamplesRef.current = [];
+      turnPhaseRef.current = 'calibrating';
       await stream.start();
-      turnPhaseRef.current = 'waiting_for_speech';
       setUiState('listening');
     } catch (err) {
       stopLiveSession();
@@ -597,15 +747,9 @@ export default function VoiceScreen() {
     stream,
   ]);
 
-  const handleMicPress = () => {
+  const handleOrbPress = () => {
     if (voiceState === 'idle') {
       void startLiveSession();
-    } else if (
-      voiceState === 'listening' &&
-      turnPhaseRef.current === 'user_speaking'
-    ) {
-      // Allow user to tap manually to send right away after speaking
-      finishUserTurnAndRequestReply();
     }
   };
 
@@ -624,7 +768,7 @@ export default function VoiceScreen() {
     permissionStatus === PermissionStatus.UNDETERMINED;
   const isMissingApiKey = apiKeyLoaded && !geminiApiKey.trim();
 
-  const getStatusHeadline = (): string => {
+  const getStateLabel = (): string => {
     if (isPermissionDenied) return 'Microphone is off';
     if (isMissingApiKey) return 'Gemini API key needed';
     if (isPermissionUndetermined && voiceState === 'idle') {
@@ -642,154 +786,162 @@ export default function VoiceScreen() {
     }
   };
 
-  const getStatusSubtext = (): string => {
-    if (isPermissionDenied) {
-      return 'Microphone is off — allow it in Settings to talk to Overwork';
-    }
-    if (isMissingApiKey) {
-      return 'Add your Gemini API key in Settings to enable live voice';
-    }
-    if (isPermissionUndetermined && voiceState === 'idle') {
-      return 'Overwork will ask for microphone permission when you tap the mic';
-    }
-    switch (voiceState) {
-      case 'listening':
-        return 'বাংলায় কথা বলুন — বলা শেষ হলে ~১ সেকেন্ড থামুন';
-      case 'thinking':
-        return userTranscript
-          ? `"${userTranscript.trim()}"`
-          : 'Waiting for Gemini Live...';
-      case 'speaking':
-        return 'Listening resumes automatically when reply finishes';
-      default:
-        return 'Tap the mic to start a live Bengali conversation';
-    }
-  };
+  const liveTranscript =
+    voiceState === 'speaking' || replyTranscript
+      ? replyTranscript?.trim() || null
+      : userTranscript?.trim() || null;
 
-  const micDisabled =
-    isPermissionDenied ||
-    isMissingApiKey ||
-    voiceState === 'thinking' ||
-    voiceState === 'speaking';
+  const orbDisabled =
+    isPermissionDenied || isMissingApiKey || voiceState !== 'idle';
 
   return (
     <SafeAreaView
       style={[styles.container, { backgroundColor: colors.background }]}
     >
-      <View style={styles.topBar}>
-        <Text style={[styles.topTitle, { color: colors.text }]}>
-          Overwork Voice
+      <View style={styles.header}>
+        <View style={styles.headerSpacer} />
+        <Text style={[styles.headerTitle, { color: colors.text }]}>
+          Overwork Live
         </Text>
-        <View
-          style={[
-            styles.statusBadge,
-            { backgroundColor: colors.card, borderColor: colors.border },
-          ]}
-        >
-          <Text style={[styles.statusBadgeText, { color: colors.textSecondary }]}>
-            Gemini Live • বাংলা
-          </Text>
-        </View>
-      </View>
-
-      <View style={styles.centerStage}>
-        <View style={styles.waveformRow}>
-          {bars.map((scaleY, idx) => (
-            <Animated.View
-              key={idx}
-              style={[
-                styles.waveBar,
-                {
-                  backgroundColor: colors.accent,
-                  transform: [{ scaleY }],
-                  opacity: voiceState === 'listening' ? 1 : 0.35,
-                },
-              ]}
-            />
-          ))}
-        </View>
-
         <Pressable
-          onPress={handleMicPress}
-          disabled={micDisabled}
+          onPress={handleOpenSettings}
+          hitSlop={10}
           style={({ pressed }) => [
-            styles.micOuterRing,
+            styles.settingsButton,
             {
-              backgroundColor: colors.accentSoft,
-              opacity: micDisabled ? 0.55 : pressed ? 0.8 : 1,
+              backgroundColor: colors.card,
+              opacity: pressed ? 0.7 : 1,
             },
           ]}
           accessibilityRole="button"
-          accessibilityLabel={getStatusHeadline()}
+          accessibilityLabel="Open Settings"
         >
-          <View
+          <Ionicons
+            name="settings-outline"
+            size={20}
+            color={colors.textSecondary}
+          />
+        </Pressable>
+      </View>
+
+      <View style={styles.centerStage}>
+        <Pressable
+          onPress={handleOrbPress}
+          disabled={orbDisabled}
+          style={({ pressed }) => [
+            styles.orbPressable,
+            {
+              opacity:
+                isPermissionDenied || isMissingApiKey
+                  ? 0.45
+                  : pressed && voiceState === 'idle'
+                  ? 0.85
+                  : 1,
+            },
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel={getStateLabel()}
+        >
+          <Animated.View
             style={[
-              styles.micInnerCircle,
+              styles.orbOuterGlow,
               {
-                backgroundColor:
-                  voiceState === 'listening'
-                    ? colors.destructive
-                    : colors.accent,
+                backgroundColor: colors.accentSoft,
+                transform: [{ scale: orbScale }],
               },
             ]}
           >
-            <Ionicons
-              name={
-                voiceState === 'thinking'
-                  ? 'hourglass-outline'
-                  : voiceState === 'speaking'
-                  ? 'volume-high'
-                  : 'mic'
-              }
-              size={44}
-              color={colors.userBubbleText}
-            />
-          </View>
+            <View
+              style={[
+                styles.orbCore,
+                {
+                  backgroundColor: colors.accent,
+                },
+              ]}
+            >
+              {voiceState === 'idle' ? (
+                <Ionicons
+                  name="mic"
+                  size={44}
+                  color={colors.userBubbleText}
+                />
+              ) : (
+                <View style={styles.waveformRow}>
+                  {bars.map((scaleY, idx) => (
+                    <Animated.View
+                      key={idx}
+                      style={[
+                        styles.waveBar,
+                        {
+                          backgroundColor: colors.userBubbleText,
+                          transform: [{ scaleY }],
+                          opacity: voiceState === 'listening' ? 1 : 0.75,
+                        },
+                      ]}
+                    />
+                  ))}
+                </View>
+              )}
+            </View>
+          </Animated.View>
         </Pressable>
 
-        <Text style={[styles.statusText, { color: colors.text }]}>
-          {getStatusHeadline()}
-        </Text>
-        <Text style={[styles.hintText, { color: colors.textSecondary }]}>
-          {getStatusSubtext()}
+        <Text style={[styles.stateText, { color: colors.text }]}>
+          {getStateLabel()}
         </Text>
 
         {isPermissionDenied && (
-          <Pressable
-            onPress={() => void Linking.openSettings()}
-            style={({ pressed }) => [
-              styles.actionButton,
-              {
-                backgroundColor: colors.accent,
-                opacity: pressed ? 0.8 : 1,
-              },
-            ]}
-          >
-            <Text
-              style={[styles.actionButtonText, { color: colors.userBubbleText }]}
-            >
-              Open Settings
+          <View style={styles.promptBlock}>
+            <Text style={[styles.promptText, { color: colors.textSecondary }]}>
+              Microphone is off — allow it in Settings to talk to Overwork
             </Text>
-          </Pressable>
+            <Pressable
+              onPress={() => void Linking.openSettings()}
+              style={({ pressed }) => [
+                styles.actionButton,
+                {
+                  backgroundColor: colors.accent,
+                  opacity: pressed ? 0.8 : 1,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.actionButtonText,
+                  { color: colors.userBubbleText },
+                ]}
+              >
+                Open Settings
+              </Text>
+            </Pressable>
+          </View>
         )}
 
         {!isPermissionDenied && isMissingApiKey && (
-          <Pressable
-            onPress={handleOpenSettings}
-            style={({ pressed }) => [
-              styles.actionButton,
-              {
-                backgroundColor: colors.accent,
-                opacity: pressed ? 0.8 : 1,
-              },
-            ]}
-          >
-            <Text
-              style={[styles.actionButtonText, { color: colors.userBubbleText }]}
-            >
-              Go to Settings
+          <View style={styles.promptBlock}>
+            <Text style={[styles.promptText, { color: colors.textSecondary }]}>
+              Add your Gemini API key in Settings to enable live voice
             </Text>
-          </Pressable>
+            <Pressable
+              onPress={handleOpenSettings}
+              style={({ pressed }) => [
+                styles.actionButton,
+                {
+                  backgroundColor: colors.accent,
+                  opacity: pressed ? 0.8 : 1,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.actionButtonText,
+                  { color: colors.userBubbleText },
+                ]}
+              >
+                Go to Settings
+              </Text>
+            </Pressable>
+          </View>
         )}
 
         {errorMessage && !isPermissionDenied && !isMissingApiKey && (
@@ -808,12 +960,12 @@ export default function VoiceScreen() {
           </View>
         )}
 
-        {replyTranscript && !errorMessage && (
+        {liveTranscript && !errorMessage && !isPermissionDenied && !isMissingApiKey && (
           <Text
-            numberOfLines={3}
+            numberOfLines={4}
             style={[styles.transcriptText, { color: colors.textSecondary }]}
           >
-            {replyTranscript.trim()}
+            {liveTranscript}
           </Text>
         )}
       </View>
@@ -847,70 +999,79 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 24,
   },
-  topBar: {
+  header: {
+    flexDirection: 'row',
     alignItems: 'center',
-    paddingTop: 12,
-    gap: 8,
+    justifyContent: 'space-between',
+    paddingTop: 10,
   },
-  topTitle: {
+  headerSpacer: {
+    width: 38,
+    height: 38,
+  },
+  headerTitle: {
     fontSize: 17,
     fontWeight: '600',
   },
-  statusBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  statusBadgeText: {
-    fontSize: 12,
-    fontWeight: '500',
+  settingsButton: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   centerStage: {
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 18,
+    gap: 24,
+  },
+  orbPressable: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  orbOuterGlow: {
+    width: 176,
+    height: 176,
+    borderRadius: 88,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  orbCore: {
+    width: 128,
+    height: 128,
+    borderRadius: 64,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   waveformRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    height: 64,
-    gap: 8,
+    height: 52,
+    gap: 6,
   },
   waveBar: {
-    width: 6,
-    height: 56,
-    borderRadius: 3,
+    width: 5,
+    height: 46,
+    borderRadius: 2.5,
   },
-  micOuterRing: {
-    width: 148,
-    height: 148,
-    borderRadius: 74,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  micInnerCircle: {
-    width: 108,
-    height: 108,
-    borderRadius: 54,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  statusText: {
+  stateText: {
     fontSize: 24,
     fontWeight: '600',
   },
-  hintText: {
+  promptBlock: {
+    alignItems: 'center',
+    gap: 14,
+    paddingHorizontal: 12,
+  },
+  promptText: {
     fontSize: 15,
     textAlign: 'center',
-    paddingHorizontal: 12,
   },
   actionButton: {
     paddingHorizontal: 22,
     paddingVertical: 11,
     borderRadius: 20,
-    marginTop: 4,
   },
   actionButtonText: {
     fontSize: 15,
@@ -929,7 +1090,8 @@ const styles = StyleSheet.create({
     fontWeight: '500',
   },
   transcriptText: {
-    fontSize: 14,
+    fontSize: 16,
+    lineHeight: 23,
     textAlign: 'center',
     paddingHorizontal: 16,
   },
