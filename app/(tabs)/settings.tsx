@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -13,6 +14,10 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../src/context/ThemeContext';
 import { useApp } from '../../src/context/AppContext';
 import { SKILLS_LIST } from '../../src/data/mock';
+import {
+  VOICE_LANGUAGE_OPTIONS,
+  getVoiceLanguageLabel,
+} from '../../src/lib/apiKeyStore';
 import { ThemeMode } from '../../src/theme';
 
 const THEME_OPTIONS: { label: string; value: ThemeMode }[] = [
@@ -27,14 +32,20 @@ export default function SettingsScreen() {
     voiceEnabled,
     setVoiceEnabled,
     voiceLanguage,
+    setVoiceLanguage,
     geminiApiKey,
     setGeminiApiKey,
   } = useApp();
   const [keyDraft, setKeyDraft] = useState(geminiApiKey);
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
+  const [languagePickerVisible, setLanguagePickerVisible] = useState(false);
 
-  const voiceLanguageLabel =
-    voiceLanguage === 'bn-BD' ? 'Bengali (বাংলা)' : voiceLanguage;
+  const voiceLanguageLabel = getVoiceLanguageLabel(voiceLanguage);
+
+  const handleSelectLanguage = async (code: string) => {
+    await setVoiceLanguage(code);
+    setLanguagePickerVisible(false);
+  };
 
   useEffect(() => {
     setKeyDraft(geminiApiKey);
@@ -168,22 +179,33 @@ export default function SettingsScreen() {
               System default
             </Text>
           </View>
-          <View
-            style={[
+          <Pressable
+            onPress={() => setLanguagePickerVisible(true)}
+            style={({ pressed }) => [
               styles.row,
               {
                 borderBottomWidth: StyleSheet.hairlineWidth,
                 borderBottomColor: colors.border,
+                backgroundColor: pressed ? colors.card : colors.cardElevated,
               },
             ]}
+            accessibilityRole="button"
+            accessibilityLabel="Select voice language"
           >
             <Text style={[styles.rowLabel, { color: colors.text }]}>
               Voice language
             </Text>
-            <Text style={[styles.rowValue, { color: colors.textSecondary }]}>
-              {voiceLanguageLabel}
-            </Text>
-          </View>
+            <View style={styles.pickerValueRow}>
+              <Text style={[styles.rowValue, { color: colors.textSecondary }]}>
+                {voiceLanguageLabel}
+              </Text>
+              <Ionicons
+                name="chevron-forward"
+                size={16}
+                color={colors.textTertiary}
+              />
+            </View>
+          </Pressable>
           <View style={styles.apiKeyBlock}>
             <View style={styles.apiKeyHeader}>
               <Text style={[styles.rowLabel, { color: colors.text }]}>
@@ -354,6 +376,88 @@ export default function SettingsScreen() {
           UI preview build — no backend connected
         </Text>
       </ScrollView>
+
+      <Modal
+        visible={languagePickerVisible}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={() => setLanguagePickerVisible(false)}
+      >
+        <SafeAreaView
+          style={[
+            styles.modalContainer,
+            { backgroundColor: colors.groupedBackground },
+          ]}
+        >
+          <View
+            style={[
+              styles.modalHeader,
+              { borderBottomColor: colors.border },
+            ]}
+          >
+            <Text style={[styles.modalTitle, { color: colors.text }]}>
+              Voice language
+            </Text>
+            <Pressable
+              onPress={() => setLanguagePickerVisible(false)}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="Done"
+            >
+              <Text style={[styles.modalDone, { color: colors.accent }]}>
+                Done
+              </Text>
+            </Pressable>
+          </View>
+          <ScrollView contentContainerStyle={styles.modalScrollContent}>
+            <View
+              style={[
+                styles.card,
+                {
+                  backgroundColor: colors.cardElevated,
+                  borderColor: colors.border,
+                },
+              ]}
+            >
+              {VOICE_LANGUAGE_OPTIONS.map((option, index) => {
+                const isSelected = voiceLanguage === option.code;
+                const isLast = index === VOICE_LANGUAGE_OPTIONS.length - 1;
+                return (
+                  <Pressable
+                    key={option.code}
+                    onPress={() => void handleSelectLanguage(option.code)}
+                    style={({ pressed }) => [
+                      styles.row,
+                      !isLast && {
+                        borderBottomWidth: StyleSheet.hairlineWidth,
+                        borderBottomColor: colors.border,
+                      },
+                      {
+                        backgroundColor: pressed
+                          ? colors.card
+                          : colors.cardElevated,
+                      },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: isSelected }}
+                  >
+                    <Text style={[styles.rowLabel, { color: colors.text }]}>
+                      {option.label}
+                    </Text>
+                    {isSelected && (
+                      <Ionicons
+                        name="checkmark"
+                        size={20}
+                        color={colors.accent}
+                      />
+                    )}
+                  </Pressable>
+                );
+              })}
+            </View>
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -406,6 +510,34 @@ const styles = StyleSheet.create({
   },
   rowValue: {
     fontSize: 15,
+  },
+  pickerValueRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  modalContainer: {
+    flex: 1,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  modalTitle: {
+    fontSize: 17,
+    fontWeight: '600',
+  },
+  modalDone: {
+    fontSize: 16,
+    fontWeight: '600',
+  },
+  modalScrollContent: {
+    paddingHorizontal: 16,
+    paddingVertical: 20,
   },
   segmentedControl: {
     flexDirection: 'row',

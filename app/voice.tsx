@@ -89,7 +89,7 @@ function computeCalibratedFloor(samples: number[]): number {
 
 export default function VoiceScreen() {
   const { colors } = useTheme();
-  const { geminiApiKey, apiKeyLoaded } = useApp();
+  const { geminiApiKey, apiKeyLoaded, voiceLanguage } = useApp();
   const router = useRouter();
 
   const [permissionStatus, setPermissionStatus] = useState<PermissionStatus>(
@@ -661,7 +661,7 @@ export default function VoiceScreen() {
 
       setUiState('thinking');
 
-      await clientRef.current.connect(geminiApiKey, {
+      await clientRef.current.connect(geminiApiKey, voiceLanguage, {
         onReady: () => {},
         onAudioChunk: (pcmBytes, sampleRate) => {
           if (!sessionActiveRef.current) return;
@@ -737,6 +737,7 @@ export default function VoiceScreen() {
     }
   }, [
     geminiApiKey,
+    voiceLanguage,
     permissionStatus,
     clearOutputPlayback,
     resetMicBuffers,

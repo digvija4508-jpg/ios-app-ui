@@ -1,5 +1,9 @@
 import { Linking } from 'react-native';
 import {
+  DEFAULT_VOICE_LANGUAGE,
+  getVoiceLanguageLabel,
+} from './apiKeyStore';
+import {
   base64ToUint8Array,
   parseSampleRateFromMimeType,
   uint8ArrayToBase64,
@@ -10,10 +14,7 @@ import {
 export const LIVE_MODEL = 'models/gemini-4-live';
 const FALLBACK_LIVE_MODEL = 'models/gemini-3.8-live';
 
-// Fixed Bengali (Bangladesh) language lock — no other language
-export const BENGALI_LANGUAGE_CODE = 'bn-BD';
-
-// Clear multilingual Gemini Live voice with natural Bengali (bn-BD) pronunciation
+// Clear multilingual Gemini Live voice
 export const GEMINI_VOICE_NAME = 'Aoede';
 
 const GEMINI_LIVE_WS_URL =
@@ -21,16 +22,25 @@ const GEMINI_LIVE_WS_URL =
 
 const CONNECT_TIMEOUT_MS = 12000;
 
-const SYSTEM_INSTRUCTION = [
-  'You are Overwork AI, a helpful real-time voice assistant.',
-  'The user speaks Bengali (বাংলা). Always understand and reply in Bengali (বাংলা) only. Never reply in Hindi, Spanish, English, or any other language. If you are unsure of a word, ask in Bengali (বাংলা).',
-  'Answer spoken questions immediately with voice, without calling any tool first.',
-  'Call open_app_or_website, take_note, or get_time_and_date ONLY when the user asks to open an app or website, save a note, or check the time or date.',
-  'Use open_app_or_website when the user asks to open a website or application, and confirm what was opened in Bengali (বাংলা).',
-  'Use take_note when the user asks to take or save a note, and confirm that the note was saved in Bengali (বাংলা).',
-  'Use get_time_and_date when the user asks for the current time or date, and say the result in Bengali (বাংলা).',
-  'Keep spoken replies short: 1-3 sentences unless the user asks for detail.',
-].join(' ');
+function buildSystemInstruction(languageCode: string): string {
+  const isSpecificLanguage =
+    Boolean(languageCode) && languageCode !== DEFAULT_VOICE_LANGUAGE;
+  const languageHint = isSpecificLanguage
+    ? ` The user selected ${getVoiceLanguageLabel(languageCode)} (${languageCode}) in Settings — prioritize understanding and replying in that language.`
+    : '';
+
+  return [
+    'You are Overwork AI, a helpful real-time voice assistant.',
+    'The user can speak any language — Bengali, English, Hindi, Tamil, Spanish, or any other. Always reply in exactly the same language the user just spoke. Never reply in a different language than the one the user spoke. If you are unsure of a word, ask in the user\'s language.' +
+      languageHint,
+    'Answer spoken questions immediately with voice, without calling any tool first.',
+    'Call open_app_or_website, take_note, or get_time_and_date ONLY when the user asks to open an app or website, save a note, or check the time or date.',
+    'Use open_app_or_website when the user asks to open a website or application, and confirm what was opened in the user\'s language.',
+    'Use take_note when the user asks to take or save a note, and confirm that the note was saved in the user\'s language.',
+    'Use get_time_and_date when the user asks for the current time or date, and say the result in the user\'s language.',
+    'Keep spoken replies short: 1-3 sentences unless the user asks for detail.',
+  ].join(' ');
+}
 
 const MOBILE_FUNCTION_DECLARATIONS = [
   {
@@ -229,9 +239,14 @@ export class GeminiLiveStreamingClient {
 
   async connect(
     apiKey: string,
+    languageCode: string,
     callbacks: GeminiLiveStreamCallbacks
   ): Promise<void> {
     const trimmedKey = apiKey.trim();
+    const selectedLang = languageCode.trim() || DEFAULT_VOICE_LANGUAGE;
+    const explicitLangCode =
+      selectedLang === DEFAULT_VOICE_LANGUAGE ? '' : selectedLang;
+
     if (!trimmedKey) {
       throw new Error('Add your Gemini API key in Settings to enable live voice.');
     }
@@ -241,24 +256,29 @@ export class GeminiLiveStreamingClient {
     this.callbacks = callbacks;
 
     try {
-      await this.openWithOptions(trimmedKey, LIVE_MODEL, true);
+      await this.openWithOptions(trimmedKey, LIVE_MODEL, explicitLangCode);
     } catch (primaryErr) {
       if (this.intentionallyClosed) return;
       const msg =
         primaryErr instanceof Error ? primaryErr.message.toLowerCase() : '';
       if (
-        msg.includes('languagecode') ||
-        msg.includes('speechconfig') ||
-        msg.includes('1007')
+        explicitLangCode &&
+        (msg.includes('languagecode') ||
+          msg.includes('speechconfig') ||
+          msg.includes('1007'))
       ) {
-        await this.openWithOptions(trimmedKey, LIVE_MODEL, false);
+        await this.openWithOptions(trimmedKey, LIVE_MODEL, '');
       } else if (
         msg.includes('not found') ||
         msg.includes('1008') ||
         msg.includes('not supported') ||
         msg.includes('invalid argument')
       ) {
-        await this.openWithOptions(trimmedKey, FALLBACK_LIVE_MODEL, true);
+        await this.openWithOptions(
+          trimmedKey,
+          FALLBACK_LIVE_MODEL,
+          explicitLangCode
+        );
       } else {
         throw primaryErr;
       }
@@ -268,7 +288,7 @@ export class GeminiLiveStreamingClient {
   private openWithOptions(
     apiKey: string,
     model: string,
-    includeLanguageCode: boolean
+    explicitLangCode: string
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const url = `${GEMINI_LIVE_WS_URL}?key=${encodeURIComponent(apiKey)}`;
@@ -313,8 +333,8 @@ export class GeminiLiveStreamingClient {
             },
           },
         };
-        if (includeLanguageCode) {
-          speechConfig.languageCode = BENGALI_LANGUAGE_CODE;
+        if (explicitLangCode) {
+          speechConfig.languageCode = explicitLangCode;
         }
 
         // Manual client-controlled VAD (automaticActivityDetection.disabled: true):
@@ -329,7 +349,7 @@ export class GeminiLiveStreamingClient {
                 speechConfig,
               },
               systemInstruction: {
-                parts: [{ text: SYSTEM_INSTRUCTION }],
+                parts: [{ text: buildSystemInstruction(explicitLangCode || DEFAULT_VOICE_LANGUAGE) }],
               },
               tools: [
                 {
