@@ -32,25 +32,41 @@ import { GeminiLiveStreamingClient } from '../src/lib/geminiLiveMobile';
 
 type VoiceState = 'idle' | 'listening' | 'thinking' | 'speaking';
 
+// Strict single-turn state machine: one finished user sentence = exactly one reply
+type TurnPhase =
+  | 'inactive'
+  | 'waiting_for_speech'
+  | 'user_speaking'
+  | 'awaiting_reply'
+  | 'ai_speaking';
+
 const BAR_COUNT = 7;
 const BAR_WEIGHTS = [0.55, 0.78, 0.92, 1.0, 0.92, 0.78, 0.55];
 
-// Streaming chunk sizing:
-// Input: ~100ms of 16kHz 16-bit mono PCM (3200 bytes) for ultra-low latency
+// Streaming chunk sizes:
+// Input: ~100ms of 16kHz 16-bit mono PCM (3200 bytes) streamed live while speaking
 const MIC_SEND_CHUNK_BYTES = 3200;
-// Output: start playback after just ~0.30s of 24kHz 16-bit mono PCM (~14.4KB)
-// then queue subsequent ~0.75s segments gaplessly while Gemini keeps streaming
+// Pre-speech rolling ring buffer (~600ms @ 16kHz Int16 mono = 19200 bytes) so first syllables are never clipped
+const PRE_SPEECH_RING_MAX_BYTES = 19200;
+// Output: start playback as soon as first ~0.30s (14.4KB @ 24kHz) arrives, then queue ~0.75s segments gaplessly
 const FIRST_PLAYBACK_BYTES = 14400;
 const NEXT_PLAYBACK_BYTES = 36000;
 
-// Speech/pause detection for honest UI state ("Listening..." -> "Thinking...")
-const SPEECH_RMS_THRESHOLD = 0.015;
-const PAUSE_RMS_THRESHOLD = 0.01;
-const PAUSE_TO_THINKING_MS = 380;
+// Turn-taking thresholds (Noise gate + balanced end-of-speech):
+// - Noise gate ignores background noise, taps, coughs, and breaths
+// - Requires >= 500ms of sustained real speech before opening a turn
+// - Requires 1150ms (1.15s) of continuous silence before ending the turn
+const SPEECH_START_RMS = 0.032;
+const SILENCE_RMS = 0.02;
+const MIN_SPEECH_DURATION_MS = 500;
+const CANDIDATE_DIP_GRACE_MS = 140;
+const END_OF_SPEECH_SILENCE_MS = 1150;
+const POST_SPEAK_COOLDOWN_MS = 350;
+const REPLY_TIMEOUT_MS = 18000;
 
 export default function VoiceScreen() {
   const { colors } = useTheme();
-  const { geminiApiKey, apiKeyLoaded, voiceLanguage } = useApp();
+  const { geminiApiKey, apiKeyLoaded } = useApp();
   const router = useRouter();
 
   const [permissionStatus, setPermissionStatus] = useState<PermissionStatus>(
@@ -61,7 +77,7 @@ export default function VoiceScreen() {
   const [userTranscript, setUserTranscript] = useState<string | null>(null);
   const [replyTranscript, setReplyTranscript] = useState<string | null>(null);
 
-  const voiceStateRef = useRef<VoiceState>('idle');
+  const turnPhaseRef = useRef<TurnPhase>('inactive');
   const sessionActiveRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -69,14 +85,19 @@ export default function VoiceScreen() {
     new GeminiLiveStreamingClient()
   );
 
-  // Mic streaming accumulation & speech pause tracking
-  const micQueueRef = useRef<Uint8Array[]>([]);
-  const micQueueBytesRef = useRef(0);
-  const lastMeterUiUpdateRef = useRef(0);
-  const hasSpokenInTurnRef = useRef(false);
-  const pauseStartedAtRef = useRef<number | null>(null);
+  // Client-side VAD + noise gate + rolling pre-speech buffer refs
+  const preSpeechRingRef = useRef<Uint8Array[]>([]);
+  const preSpeechRingBytesRef = useRef(0);
+  const micSendQueueRef = useRef<Uint8Array[]>([]);
+  const micSendQueueBytesRef = useRef(0);
+  const candidateSpeechStartRef = useRef<number | null>(null);
+  const candidateLastLoudRef = useRef<number>(0);
+  const silenceStartedAtRef = useRef<number | null>(null);
+  const cooldownUntilRef = useRef<number>(0);
+  const lastMeterUiUpdateRef = useRef<number>(0);
+  const replyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Streaming audio output queue (plays first segment immediately while remaining chunks stream in)
+  // Streaming audio output queue (plays immediately on first chunk, never interrupted mid-reply)
   const outPcmQueueRef = useRef<Uint8Array[]>([]);
   const outPcmBytesRef = useRef(0);
   const outSampleRateRef = useRef(24000);
@@ -95,10 +116,16 @@ export default function VoiceScreen() {
     Array.from({ length: BAR_COUNT }, () => new Animated.Value(0.22))
   ).current;
 
-  const setStateSynced = useCallback((next: VoiceState) => {
-    voiceStateRef.current = next;
+  const setUiState = useCallback((next: VoiceState) => {
     if (mountedRef.current) {
       setVoiceState(next);
+    }
+  }, []);
+
+  const clearReplyTimeout = useCallback(() => {
+    if (replyTimeoutRef.current !== null) {
+      clearTimeout(replyTimeoutRef.current);
+      replyTimeoutRef.current = null;
     }
   }, []);
 
@@ -118,8 +145,9 @@ export default function VoiceScreen() {
       if (now - lastMeterUiUpdateRef.current < 65) return;
       lastMeterUiUpdateRef.current = now;
 
-      // Map RMS (0..0.25+) to bar scale (0.18..1.0)
-      const normalized = Math.max(0.18, Math.min(1, 0.18 + rms * 5.2));
+      // Apply noise gate visually too so quiet room noise stays calm
+      const gated = rms < SILENCE_RMS ? 0 : rms - SILENCE_RMS;
+      const normalized = Math.max(0.18, Math.min(1, 0.18 + gated * 5.8));
       bars.forEach((bar, idx) => {
         const target = Math.max(
           0.18,
@@ -134,6 +162,16 @@ export default function VoiceScreen() {
     },
     [bars]
   );
+
+  const resetMicBuffers = useCallback(() => {
+    preSpeechRingRef.current = [];
+    preSpeechRingBytesRef.current = 0;
+    micSendQueueRef.current = [];
+    micSendQueueBytesRef.current = 0;
+    candidateSpeechStartRef.current = null;
+    candidateLastLoudRef.current = 0;
+    silenceStartedAtRef.current = null;
+  }, []);
 
   const clearOutputPlayback = useCallback(() => {
     outPcmQueueRef.current = [];
@@ -154,6 +192,37 @@ export default function VoiceScreen() {
       fn();
     }
   }, [playlist]);
+
+  const finishUserTurnAndRequestReply = useCallback(() => {
+    if (turnPhaseRef.current !== 'user_speaking') return;
+
+    // Flush any remaining PCM bytes before signaling activityEnd
+    if (micSendQueueBytesRef.current > 0) {
+      const merged = concatUint8Arrays(micSendQueueRef.current);
+      micSendQueueRef.current = [];
+      micSendQueueBytesRef.current = 0;
+      clientRef.current.sendPcmChunk(merged);
+    }
+
+    resetMicBuffers();
+    turnPhaseRef.current = 'awaiting_reply';
+    resetBars();
+    setUiState('thinking');
+
+    clientRef.current.sendActivityEnd();
+
+    // Safety guard so we never get stuck in "Thinking..." if network drops
+    clearReplyTimeout();
+    replyTimeoutRef.current = setTimeout(() => {
+      if (turnPhaseRef.current === 'awaiting_reply' && sessionActiveRef.current) {
+        turnPhaseRef.current = 'waiting_for_speech';
+        setUiState('listening');
+        if (mountedRef.current) {
+          setErrorMessage('No reply received from Gemini Live. Please speak again.');
+        }
+      }
+    }, REPLY_TIMEOUT_MS);
+  }, [clearReplyTimeout, resetBars, resetMicBuffers, setUiState]);
 
   const flushOutputSegment = useCallback(
     (force: boolean) => {
@@ -182,14 +251,10 @@ export default function VoiceScreen() {
 
       const wasFirst = newIndex === 0;
       if (wasFirst) {
-        // Echo guard: tell Gemini the user's audio stream paused while AI speaks
-        clientRef.current.sendAudioStreamEnd();
-        hasSpokenInTurnRef.current = false;
-        pauseStartedAtRef.current = null;
-        micQueueRef.current = [];
-        micQueueBytesRef.current = 0;
+        clearReplyTimeout();
+        turnPhaseRef.current = 'ai_speaking';
         resetBars();
-        setStateSynced('speaking');
+        setUiState('speaking');
       }
 
       try {
@@ -210,16 +275,22 @@ export default function VoiceScreen() {
         }
       }
     },
-    [playlist, resetBars, setStateSynced]
+    [clearReplyTimeout, playlist, resetBars, setUiState]
   );
 
-  // Real-time microphone PCM buffer handler (fires continuously while speaking)
+  // Real-time 16kHz mono PCM mic handler with strict noise gate & 1.15s end-of-speech window
   const handleMicBuffer = useCallback(
     (buffer: AudioStreamBuffer) => {
-      if (!sessionActiveRef.current) return;
+      if (!sessionActiveRef.current || !clientRef.current.isReady()) return;
 
-      // Echo guard: mute mic forwarding while assistant voice is playing
-      if (voiceStateRef.current === 'speaking') {
+      const phase = turnPhaseRef.current;
+      // Strict one-turn = one-reply lock: ignore ALL mic audio while thinking or AI is speaking
+      if (phase !== 'waiting_for_speech' && phase !== 'user_speaking') {
+        return;
+      }
+
+      const now = Date.now();
+      if (now < cooldownUntilRef.current) {
         return;
       }
 
@@ -230,50 +301,90 @@ export default function VoiceScreen() {
       );
       if (pcmBytes.length === 0) return;
 
-      if (voiceStateRef.current === 'listening') {
-        animateBarsFromRms(rms);
-      }
+      animateBarsFromRms(rms);
 
-      // Track speech onset and brief pause so UI reflects Listening -> Thinking honestly
-      const now = Date.now();
-      if (rms >= SPEECH_RMS_THRESHOLD) {
-        if (!hasSpokenInTurnRef.current) {
-          hasSpokenInTurnRef.current = true;
-          if (mountedRef.current) {
-            setUserTranscript(null);
-            setReplyTranscript(null);
-          }
-        }
-        pauseStartedAtRef.current = null;
-        if (voiceStateRef.current === 'thinking') {
-          setStateSynced('listening');
-        }
-      } else if (hasSpokenInTurnRef.current && rms < PAUSE_RMS_THRESHOLD) {
-        if (pauseStartedAtRef.current === null) {
-          pauseStartedAtRef.current = now;
-        } else if (
-          now - pauseStartedAtRef.current >= PAUSE_TO_THINKING_MS &&
-          voiceStateRef.current === 'listening'
+      if (phase === 'waiting_for_speech') {
+        // Maintain rolling 600ms pre-speech ring buffer locally (nothing sent to Gemini yet)
+        preSpeechRingRef.current.push(pcmBytes);
+        preSpeechRingBytesRef.current += pcmBytes.length;
+        while (
+          preSpeechRingBytesRef.current > PRE_SPEECH_RING_MAX_BYTES &&
+          preSpeechRingRef.current.length > 1
         ) {
-          setStateSynced('thinking');
-          resetBars();
+          const dropped = preSpeechRingRef.current.shift()!;
+          preSpeechRingBytesRef.current -= dropped.length;
         }
+
+        if (rms >= SPEECH_START_RMS) {
+          if (candidateSpeechStartRef.current === null) {
+            candidateSpeechStartRef.current = now;
+          }
+          candidateLastLoudRef.current = now;
+
+          // Only open a real turn once sustained speech exceeds 500ms
+          if (now - candidateSpeechStartRef.current >= MIN_SPEECH_DURATION_MS) {
+            turnPhaseRef.current = 'user_speaking';
+            silenceStartedAtRef.current = null;
+            candidateSpeechStartRef.current = null;
+
+            if (mountedRef.current) {
+              setErrorMessage(null);
+              setUserTranscript(null);
+              setReplyTranscript(null);
+            }
+
+            // Signal activityStart + flush pre-speech buffer so start of sentence is intact
+            clientRef.current.sendActivityStart();
+            if (preSpeechRingBytesRef.current > 0) {
+              const preAudio = concatUint8Arrays(preSpeechRingRef.current);
+              preSpeechRingRef.current = [];
+              preSpeechRingBytesRef.current = 0;
+              for (
+                let offset = 0;
+                offset < preAudio.length;
+                offset += MIC_SEND_CHUNK_BYTES
+              ) {
+                clientRef.current.sendPcmChunk(
+                  preAudio.subarray(
+                    offset,
+                    Math.min(offset + MIC_SEND_CHUNK_BYTES, preAudio.length)
+                  )
+                );
+              }
+            }
+          }
+        } else if (
+          candidateSpeechStartRef.current !== null &&
+          now - candidateLastLoudRef.current > CANDIDATE_DIP_GRACE_MS
+        ) {
+          // Short tap, cough, or breath under 500ms -> completely ignored
+          candidateSpeechStartRef.current = null;
+        }
+        return;
       }
 
-      if (!clientRef.current.isReady()) return;
-
-      // Batch to ~100ms chunks (3200 bytes @ 16kHz Int16 mono) and stream immediately
-      micQueueRef.current.push(pcmBytes);
-      micQueueBytesRef.current += pcmBytes.length;
-
-      if (micQueueBytesRef.current >= MIC_SEND_CHUNK_BYTES) {
-        const merged = concatUint8Arrays(micQueueRef.current);
-        micQueueRef.current = [];
-        micQueueBytesRef.current = 0;
+      // phase === 'user_speaking': stream 100ms 16kHz PCM chunks live while user speaks
+      micSendQueueRef.current.push(pcmBytes);
+      micSendQueueBytesRef.current += pcmBytes.length;
+      if (micSendQueueBytesRef.current >= MIC_SEND_CHUNK_BYTES) {
+        const merged = concatUint8Arrays(micSendQueueRef.current);
+        micSendQueueRef.current = [];
+        micSendQueueBytesRef.current = 0;
         clientRef.current.sendPcmChunk(merged);
       }
+
+      // Balanced end-of-speech: require 1.15s of continuous silence so mid-sentence pauses never cut off
+      if (rms >= SILENCE_RMS) {
+        silenceStartedAtRef.current = null;
+      } else {
+        if (silenceStartedAtRef.current === null) {
+          silenceStartedAtRef.current = now;
+        } else if (now - silenceStartedAtRef.current >= END_OF_SPEECH_SILENCE_MS) {
+          finishUserTurnAndRequestReply();
+        }
+      }
     },
-    [animateBarsFromRms, resetBars, setStateSynced]
+    [animateBarsFromRms, finishUserTurnAndRequestReply]
   );
 
   const { stream } = useAudioStream({
@@ -285,10 +396,9 @@ export default function VoiceScreen() {
 
   const stopLiveSession = useCallback(() => {
     sessionActiveRef.current = false;
-    hasSpokenInTurnRef.current = false;
-    pauseStartedAtRef.current = null;
-    micQueueRef.current = [];
-    micQueueBytesRef.current = 0;
+    turnPhaseRef.current = 'inactive';
+    clearReplyTimeout();
+    resetMicBuffers();
 
     try {
       stream.stop();
@@ -299,8 +409,8 @@ export default function VoiceScreen() {
     clientRef.current.close();
     clearOutputPlayback();
     resetBars();
-    setStateSynced('idle');
-  }, [stream, clearOutputPlayback, resetBars, setStateSynced]);
+    setUiState('idle');
+  }, [clearReplyTimeout, resetMicBuffers, stream, clearOutputPlayback, resetBars, setUiState]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -312,6 +422,8 @@ export default function VoiceScreen() {
     return () => {
       mountedRef.current = false;
       sessionActiveRef.current = false;
+      turnPhaseRef.current = 'inactive';
+      clearReplyTimeout();
       try {
         stream.stop();
       } catch {
@@ -320,9 +432,9 @@ export default function VoiceScreen() {
       clientRef.current.close();
       clearOutputPlayback();
     };
-  }, [stream, clearOutputPlayback]);
+  }, [clearReplyTimeout, stream, clearOutputPlayback]);
 
-  // Return cleanly from "Speaking..." -> "Listening..." once the final streamed segment finishes
+  // Let the single reply finish playing fully before listening for the next sentence
   useEffect(() => {
     if (voiceState !== 'speaking') return;
     if (!turnCompleteReceivedRef.current) return;
@@ -339,10 +451,15 @@ export default function VoiceScreen() {
 
     if (finishedAll) {
       clearOutputPlayback();
+      resetMicBuffers();
+      // Brief cooldown so residual speaker echo never triggers a false speech start
+      cooldownUntilRef.current = Date.now() + POST_SPEAK_COOLDOWN_MS;
       if (sessionActiveRef.current && clientRef.current.isReady()) {
-        setStateSynced('listening');
+        turnPhaseRef.current = 'waiting_for_speech';
+        setUiState('listening');
       } else {
-        setStateSynced('idle');
+        turnPhaseRef.current = 'inactive';
+        setUiState('idle');
       }
     }
   }, [
@@ -353,7 +470,8 @@ export default function VoiceScreen() {
     playlistStatus.currentIndex,
     playlistStatus.currentTime,
     clearOutputPlayback,
-    setStateSynced,
+    resetMicBuffers,
+    setUiState,
   ]);
 
   const startLiveSession = useCallback(async () => {
@@ -381,26 +499,29 @@ export default function VoiceScreen() {
 
     try {
       clearOutputPlayback();
+      resetMicBuffers();
       sessionActiveRef.current = true;
-      hasSpokenInTurnRef.current = false;
-      pauseStartedAtRef.current = null;
-      micQueueRef.current = [];
-      micQueueBytesRef.current = 0;
+      turnPhaseRef.current = 'inactive';
 
-      // Keep speaker output active alongside live mic capture
       await setAudioModeAsync({
         allowsRecording: true,
         playsInSilentMode: true,
         shouldRouteThroughEarpiece: false,
       });
 
-      setStateSynced('thinking');
+      setUiState('thinking');
 
-      // Connect Gemini Live WebSocket first so audio streams immediately on start
-      await clientRef.current.connect(geminiApiKey, voiceLanguage, {
+      await clientRef.current.connect(geminiApiKey, {
         onReady: () => {},
         onAudioChunk: (pcmBytes, sampleRate) => {
           if (!sessionActiveRef.current) return;
+          // Accept audio strictly for the current active reply turn
+          if (
+            turnPhaseRef.current !== 'awaiting_reply' &&
+            turnPhaseRef.current !== 'ai_speaking'
+          ) {
+            return;
+          }
           outSampleRateRef.current = sampleRate;
           outPcmQueueRef.current.push(pcmBytes);
           outPcmBytesRef.current += pcmBytes.length;
@@ -420,16 +541,20 @@ export default function VoiceScreen() {
         },
         onTurnComplete: () => {
           if (!sessionActiveRef.current) return;
+          clearReplyTimeout();
+          if (
+            turnPhaseRef.current !== 'awaiting_reply' &&
+            turnPhaseRef.current !== 'ai_speaking'
+          ) {
+            return;
+          }
           turnCompleteReceivedRef.current = true;
           flushOutputSegment(true);
           if (segmentsQueuedInTurnRef.current === 0) {
-            setStateSynced('listening');
-          }
-        },
-        onInterrupted: () => {
-          clearOutputPlayback();
-          if (sessionActiveRef.current) {
-            setStateSynced('listening');
+            // Model finished with no audio payload; return cleanly to listening
+            resetMicBuffers();
+            turnPhaseRef.current = 'waiting_for_speech';
+            setUiState('listening');
           }
         },
         onError: (msg) => {
@@ -448,7 +573,8 @@ export default function VoiceScreen() {
       if (!sessionActiveRef.current) return;
 
       await stream.start();
-      setStateSynced('listening');
+      turnPhaseRef.current = 'waiting_for_speech';
+      setUiState('listening');
     } catch (err) {
       stopLiveSession();
       if (mountedRef.current) {
@@ -461,11 +587,12 @@ export default function VoiceScreen() {
     }
   }, [
     geminiApiKey,
-    voiceLanguage,
     permissionStatus,
     clearOutputPlayback,
+    resetMicBuffers,
+    setUiState,
     flushOutputSegment,
-    setStateSynced,
+    clearReplyTimeout,
     stopLiveSession,
     stream,
   ]);
@@ -473,27 +600,12 @@ export default function VoiceScreen() {
   const handleMicPress = () => {
     if (voiceState === 'idle') {
       void startLiveSession();
-    } else if (voiceState === 'listening') {
-      // Flush any buffered mic PCM and immediately trigger Gemini response
-      if (micQueueBytesRef.current > 0) {
-        const merged = concatUint8Arrays(micQueueRef.current);
-        micQueueRef.current = [];
-        micQueueBytesRef.current = 0;
-        clientRef.current.sendPcmChunk(merged);
-      }
-      clientRef.current.sendAudioStreamEnd();
-      hasSpokenInTurnRef.current = false;
-      pauseStartedAtRef.current = null;
-      setUserTranscript(null);
-      setReplyTranscript(null);
-      resetBars();
-      setStateSynced('thinking');
-    } else if (voiceState === 'speaking') {
-      // Barge-in: stop AI playback immediately and resume listening
-      clearOutputPlayback();
-      setUserTranscript(null);
-      setReplyTranscript(null);
-      setStateSynced('listening');
+    } else if (
+      voiceState === 'listening' &&
+      turnPhaseRef.current === 'user_speaking'
+    ) {
+      // Allow user to tap manually to send right away after speaking
+      finishUserTurnAndRequestReply();
     }
   };
 
@@ -542,20 +654,23 @@ export default function VoiceScreen() {
     }
     switch (voiceState) {
       case 'listening':
-        return 'বাংলায় কথা বলুন — থামলেই উত্তর শুরু হবে';
+        return 'বাংলায় কথা বলুন — বলা শেষ হলে ~১ সেকেন্ড থামুন';
       case 'thinking':
         return userTranscript
           ? `"${userTranscript.trim()}"`
-          : 'Connecting to Gemini Live...';
+          : 'Waiting for Gemini Live...';
       case 'speaking':
-        return 'Tap the mic to interrupt';
+        return 'Listening resumes automatically when reply finishes';
       default:
         return 'Tap the mic to start a live Bengali conversation';
     }
   };
 
   const micDisabled =
-    isPermissionDenied || isMissingApiKey || voiceState === 'thinking';
+    isPermissionDenied ||
+    isMissingApiKey ||
+    voiceState === 'thinking' ||
+    voiceState === 'speaking';
 
   return (
     <SafeAreaView
@@ -601,7 +716,7 @@ export default function VoiceScreen() {
             styles.micOuterRing,
             {
               backgroundColor: colors.accentSoft,
-              opacity: micDisabled ? 0.45 : pressed ? 0.8 : 1,
+              opacity: micDisabled ? 0.55 : pressed ? 0.8 : 1,
             },
           ]}
           accessibilityRole="button"
@@ -620,9 +735,7 @@ export default function VoiceScreen() {
           >
             <Ionicons
               name={
-                voiceState === 'listening'
-                  ? 'mic'
-                  : voiceState === 'thinking'
+                voiceState === 'thinking'
                   ? 'hourglass-outline'
                   : voiceState === 'speaking'
                   ? 'volume-high'

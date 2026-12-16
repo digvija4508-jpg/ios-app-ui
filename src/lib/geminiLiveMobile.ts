@@ -1,5 +1,4 @@
 import { Linking } from 'react-native';
-import { DEFAULT_VOICE_LANGUAGE } from './apiKeyStore';
 import {
   base64ToUint8Array,
   parseSampleRateFromMimeType,
@@ -11,7 +10,10 @@ import {
 export const LIVE_MODEL = 'models/gemini-4-live';
 const FALLBACK_LIVE_MODEL = 'models/gemini-3.8-live';
 
-// Clear multilingual Gemini Live voice with strong Bengali (bn-BD) pronunciation
+// Fixed Bengali (Bangladesh) language lock — no other language
+export const BENGALI_LANGUAGE_CODE = 'bn-BD';
+
+// Clear multilingual Gemini Live voice with natural Bengali (bn-BD) pronunciation
 export const GEMINI_VOICE_NAME = 'Aoede';
 
 const GEMINI_LIVE_WS_URL =
@@ -19,23 +21,16 @@ const GEMINI_LIVE_WS_URL =
 
 const CONNECT_TIMEOUT_MS = 12000;
 
-function buildSystemInstruction(languageCode: string): string {
-  const isBengali = languageCode.toLowerCase().startsWith('bn');
-  const languageRule = isBengali
-    ? 'The user speaks Bengali (Bangla). Always understand and reply in Bengali (Bangla) only. Never reply in Hindi, Spanish, English, or any other language. If you are unsure of a word, ask in Bengali.'
-    : `Always understand and reply only in language code ${languageCode}.`;
-
-  return [
-    'You are Overwork AI, a helpful real-time voice assistant.',
-    languageRule,
-    'Answer spoken questions immediately with voice, without calling any tool first.',
-    'Call open_app_or_website, take_note, or get_time_and_date ONLY when the user asks to open an app or website, save a note, or check the time or date.',
-    'Use open_app_or_website when the user asks to open a website or application, and confirm what was opened in Bengali.',
-    'Use take_note when the user asks to take or save a note, and confirm that the note was saved in Bengali.',
-    'Use get_time_and_date when the user asks for the current time or date, and say the result in Bengali.',
-    'Keep spoken replies short: 1-3 sentences unless the user asks for detail.',
-  ].join(' ');
-}
+const SYSTEM_INSTRUCTION = [
+  'You are Overwork AI, a helpful real-time voice assistant.',
+  'The user speaks Bengali (বাংলা). Always understand and reply in Bengali (বাংলা) only. Never reply in Hindi, Spanish, English, or any other language. If you are unsure of a word, ask in Bengali.',
+  'Answer spoken questions immediately with voice, without calling any tool first.',
+  'Call open_app_or_website, take_note, or get_time_and_date ONLY when the user asks to open an app or website, save a note, or check the time or date.',
+  'Use open_app_or_website when the user asks to open a website or application, and confirm what was opened in Bengali.',
+  'Use take_note when the user asks to take or save a note, and confirm that the note was saved in Bengali.',
+  'Use get_time_and_date when the user asks for the current time or date, and say the result in Bengali.',
+  'Keep spoken replies short: 1-3 sentences unless the user asks for detail.',
+].join(' ');
 
 const MOBILE_FUNCTION_DECLARATIONS = [
   {
@@ -85,7 +80,6 @@ export interface GeminiLiveStreamCallbacks {
   onUserTranscript: (text: string) => void;
   onModelTranscript: (text: string) => void;
   onTurnComplete: () => void;
-  onInterrupted: () => void;
   onError: (message: string) => void;
   onClose: () => void;
 }
@@ -235,11 +229,9 @@ export class GeminiLiveStreamingClient {
 
   async connect(
     apiKey: string,
-    languageCode: string,
     callbacks: GeminiLiveStreamCallbacks
   ): Promise<void> {
     const trimmedKey = apiKey.trim();
-    const lang = languageCode.trim() || DEFAULT_VOICE_LANGUAGE;
     if (!trimmedKey) {
       throw new Error('Add your Gemini API key in Settings to enable live voice.');
     }
@@ -249,7 +241,7 @@ export class GeminiLiveStreamingClient {
     this.callbacks = callbacks;
 
     try {
-      await this.openWithOptions(trimmedKey, LIVE_MODEL, lang, true);
+      await this.openWithOptions(trimmedKey, LIVE_MODEL, true);
     } catch (primaryErr) {
       if (this.intentionallyClosed) return;
       const msg =
@@ -259,14 +251,14 @@ export class GeminiLiveStreamingClient {
         msg.includes('speechconfig') ||
         msg.includes('1007')
       ) {
-        await this.openWithOptions(trimmedKey, LIVE_MODEL, lang, false);
+        await this.openWithOptions(trimmedKey, LIVE_MODEL, false);
       } else if (
         msg.includes('not found') ||
         msg.includes('1008') ||
         msg.includes('not supported') ||
         msg.includes('invalid argument')
       ) {
-        await this.openWithOptions(trimmedKey, FALLBACK_LIVE_MODEL, lang, true);
+        await this.openWithOptions(trimmedKey, FALLBACK_LIVE_MODEL, true);
       } else {
         throw primaryErr;
       }
@@ -276,7 +268,6 @@ export class GeminiLiveStreamingClient {
   private openWithOptions(
     apiKey: string,
     model: string,
-    languageCode: string,
     includeLanguageCode: boolean
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
@@ -322,12 +313,13 @@ export class GeminiLiveStreamingClient {
             },
           },
         };
-        if (includeLanguageCode && languageCode) {
-          speechConfig.languageCode = languageCode;
+        if (includeLanguageCode) {
+          speechConfig.languageCode = BENGALI_LANGUAGE_CODE;
         }
 
-        // Mirrors desktop nahiyandev/Conversation/src/lib/geminiLive.ts setup
-        // with fast server-side VAD (350ms silence) + Bengali (bn-BD) language lock
+        // Manual client-controlled VAD (automaticActivityDetection.disabled: true):
+        // Prevents mid-sentence cutoffs, noise triggers, and reply restarts.
+        // Client sends activityStart after >=500ms real speech and activityEnd after 1.15s silence.
         ws.send(
           JSON.stringify({
             setup: {
@@ -337,7 +329,7 @@ export class GeminiLiveStreamingClient {
                 speechConfig,
               },
               systemInstruction: {
-                parts: [{ text: buildSystemInstruction(languageCode) }],
+                parts: [{ text: SYSTEM_INSTRUCTION }],
               },
               tools: [
                 {
@@ -348,10 +340,7 @@ export class GeminiLiveStreamingClient {
               outputAudioTranscription: {},
               realtimeInputConfig: {
                 automaticActivityDetection: {
-                  startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
-                  endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-                  silenceDurationMs: 350,
-                  prefixPaddingMs: 80,
+                  disabled: true,
                 },
               },
             },
@@ -413,7 +402,6 @@ export class GeminiLiveStreamingClient {
 
         const serverContent = msg.serverContent as
           | {
-              interrupted?: boolean;
               turnComplete?: boolean;
               inputTranscription?: { text?: string };
               outputTranscription?: { text?: string };
@@ -427,10 +415,6 @@ export class GeminiLiveStreamingClient {
           | undefined;
 
         if (serverContent) {
-          if (serverContent.interrupted) {
-            this.callbacks?.onInterrupted();
-          }
-
           const parts = serverContent.modelTurn?.parts ?? [];
           for (const part of parts) {
             if (part.inlineData?.data) {
@@ -547,6 +531,21 @@ export class GeminiLiveStreamingClient {
     }
   }
 
+  sendActivityStart(): void {
+    if (!this.isReady()) return;
+    try {
+      this.ws!.send(
+        JSON.stringify({
+          realtimeInput: {
+            activityStart: {},
+          },
+        })
+      );
+    } catch {
+      // Ignore send errors while socket is closing
+    }
+  }
+
   sendPcmChunk(pcm16kBytes: Uint8Array): void {
     if (!this.isReady() || pcm16kBytes.length === 0) return;
     try {
@@ -565,13 +564,13 @@ export class GeminiLiveStreamingClient {
     }
   }
 
-  sendAudioStreamEnd(): void {
+  sendActivityEnd(): void {
     if (!this.isReady()) return;
     try {
       this.ws!.send(
         JSON.stringify({
           realtimeInput: {
-            audioStreamEnd: true,
+            activityEnd: {},
           },
         })
       );
