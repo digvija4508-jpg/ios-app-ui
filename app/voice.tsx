@@ -30,6 +30,11 @@ import {
 import { GeminiLiveStreamingClient } from '../src/lib/geminiLiveMobile';
 
 type VoiceState = 'idle' | 'listening' | 'speaking' | 'error';
+type PlayerSlot = 'A' | 'B';
+
+const otherSlot = (slot: PlayerSlot): PlayerSlot => (slot === 'A' ? 'B' : 'A');
+const slotLabel = (slot: PlayerSlot): string =>
+  slot === 'A' ? 'player A' : 'player B';
 
 const BAR_COUNT = 7;
 const BAR_WEIGHTS = [0.5, 0.74, 0.92, 1.0, 0.92, 0.74, 0.5];
@@ -65,17 +70,24 @@ export default function VoiceScreen() {
   const mountedRef = useRef(true);
   const clientRef = useRef(new GeminiLiveStreamingClient());
 
-  // Progressive segmented reply playback refs for the single player
+  // Progressive segmented reply playback refs for alternating player A / player B
   const replyChunksRef = useRef<Uint8Array[]>([]);
   const replyBufferedBytesRef = useRef<number>(0);
   const replySampleRateRef = useRef<number>(24000);
   const turnCompleteRef = useRef<boolean>(false);
   const segmentActiveRef = useRef<boolean>(false);
   const hasPlayedFirstSegmentRef = useRef<boolean>(false);
-  const wavCleanupRef = useRef<(() => void) | null>(null);
-  const nextSegmentRef = useRef<{ uri: string; cleanup: () => void } | null>(
-    null
-  );
+  const activeSlotRef = useRef<PlayerSlot>('A');
+  const wavCleanupMapRef = useRef<Record<PlayerSlot, (() => void) | null>>({
+    A: null,
+    B: null,
+  });
+  const preloadedIdleRef = useRef<{
+    slot: PlayerSlot;
+    uri: string;
+    isLoaded: boolean;
+    statusAtReplace: AudioStatus;
+  } | null>(null);
 
   // Load-aware playback, timing & watchdog refs
   const turnStartAtRef = useRef<number>(0);
@@ -97,25 +109,39 @@ export default function VoiceScreen() {
   const watchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastMeterUpdateRef = useRef<number>(0);
 
-  const player = useAudioPlayer(null, {
+  const playerA = useAudioPlayer(null, {
     updateInterval: 100,
     keepAudioSessionActive: true,
   });
-  const playerStatus = useAudioPlayerStatus(player);
-  const playerStatusRef = useRef<AudioStatus>(playerStatus);
-  playerStatusRef.current = playerStatus;
+  const playerB = useAudioPlayer(null, {
+    updateInterval: 100,
+    keepAudioSessionActive: true,
+  });
+  const statusA = useAudioPlayerStatus(playerA);
+  const statusB = useAudioPlayerStatus(playerB);
+  const statusMapRef = useRef<Record<PlayerSlot, AudioStatus>>({
+    A: statusA,
+    B: statusB,
+  });
+  statusMapRef.current = { A: statusA, B: statusB };
+
+  const getPlayer = useCallback(
+    (slot: PlayerSlot) => (slot === 'A' ? playerA : playerB),
+    [playerA, playerB]
+  );
 
   const orbScale = useRef(new Animated.Value(1)).current;
   const bars = useRef(
     Array.from({ length: BAR_COUNT }, () => new Animated.Value(0.2))
   ).current;
 
-  const logTurnEvent = useCallback((event: string) => {
+  const logTurnEvent = useCallback((event: string, slot?: PlayerSlot) => {
+    const formatted = slot ? `${event} (${slotLabel(slot)})` : event;
     const elapsed =
       turnStartAtRef.current > 0 ? Date.now() - turnStartAtRef.current : 0;
-    console.log(`[Voice +${elapsed}ms] ${event}`);
+    console.log(`[Voice +${elapsed}ms] ${formatted}`);
     if (mountedRef.current) {
-      setLastEvent(event);
+      setLastEvent(formatted);
     }
   }, []);
 
@@ -140,7 +166,7 @@ export default function VoiceScreen() {
     }
   }, []);
 
-  const clearPlaybackTimers = useCallback((keepPrewritten = false) => {
+  const clearPlaybackTimers = useCallback((keepPreloaded = false) => {
     if (loadFallbackTimerRef.current !== null) {
       clearTimeout(loadFallbackTimerRef.current);
       loadFallbackTimerRef.current = null;
@@ -149,9 +175,8 @@ export default function VoiceScreen() {
       clearTimeout(watchdogTimerRef.current);
       watchdogTimerRef.current = null;
     }
-    if (!keepPrewritten && nextSegmentRef.current) {
-      nextSegmentRef.current.cleanup();
-      nextSegmentRef.current = null;
+    if (!keepPreloaded) {
+      preloadedIdleRef.current = null;
     }
   }, []);
 
@@ -204,6 +229,7 @@ export default function VoiceScreen() {
     turnCompleteRef.current = false;
     segmentActiveRef.current = false;
     hasPlayedFirstSegmentRef.current = false;
+    activeSlotRef.current = 'A';
     firstAudioChunkAtRef.current = 0;
     loggedFirstPlayDelayRef.current = false;
     pendingPlayRef.current = null;
@@ -212,15 +238,24 @@ export default function VoiceScreen() {
     statusAtReplaceRef.current = null;
     statusAtPlayRef.current = null;
     try {
-      player.pause();
+      playerA.pause();
     } catch {
       // Ignore pause errors
     }
-    if (wavCleanupRef.current) {
-      wavCleanupRef.current();
-      wavCleanupRef.current = null;
+    try {
+      playerB.pause();
+    } catch {
+      // Ignore pause errors
     }
-  }, [clearPlaybackTimers, player]);
+    if (wavCleanupMapRef.current.A) {
+      wavCleanupMapRef.current.A();
+      wavCleanupMapRef.current.A = null;
+    }
+    if (wavCleanupMapRef.current.B) {
+      wavCleanupMapRef.current.B();
+      wavCleanupMapRef.current.B = null;
+    }
+  }, [clearPlaybackTimers, playerA, playerB]);
 
   const stopSessionRef = useRef<(nextState?: VoiceState) => void>(() => {});
 
@@ -276,42 +311,50 @@ export default function VoiceScreen() {
     setStateSynced,
   ]);
 
-  const startPlaybackWatchdog = useCallback(() => {
-    if (watchdogTimerRef.current !== null) {
-      clearTimeout(watchdogTimerRef.current);
-    }
-    const scheduleRetry = () => {
-      watchdogTimerRef.current = setTimeout(() => {
-        watchdogTimerRef.current = null;
-        if (
-          !mountedRef.current ||
-          stateRef.current !== 'speaking' ||
-          !segmentActiveRef.current ||
-          observedPlayingRef.current ||
-          player.playing
-        ) {
-          return;
-        }
+  const startPlaybackWatchdog = useCallback(
+    (slot: PlayerSlot) => {
+      if (watchdogTimerRef.current !== null) {
+        clearTimeout(watchdogTimerRef.current);
+      }
+      const targetPlayer = getPlayer(slot);
+      const scheduleRetry = () => {
+        watchdogTimerRef.current = setTimeout(() => {
+          watchdogTimerRef.current = null;
+          if (
+            !mountedRef.current ||
+            stateRef.current !== 'speaking' ||
+            !segmentActiveRef.current ||
+            activeSlotRef.current !== slot ||
+            observedPlayingRef.current ||
+            targetPlayer.playing
+          ) {
+            return;
+          }
 
-        // Retry play every 2s while the turn is alive; never discard buffered audio
-        // (only the 30s safety timer is allowed to end a stuck turn).
-        try {
-          statusAtPlayRef.current = playerStatusRef.current;
-          player.play();
-          logTurnEvent('play called (watchdog retry)');
-        } catch {
-          // Keep retrying until playing starts or 30s safety timer fires
-        }
+          // Retry play every 2s while the turn is alive; never discard buffered audio
+          // (only the 30s safety timer is allowed to end a stuck turn).
+          try {
+            statusAtPlayRef.current = statusMapRef.current[slot];
+            targetPlayer.play();
+            logTurnEvent('play called (watchdog retry)', slot);
+          } catch {
+            // Keep retrying until playing starts or 30s safety timer fires
+          }
 
-        scheduleRetry();
-      }, PLAYBACK_WATCHDOG_MS);
-    };
-    scheduleRetry();
-  }, [logTurnEvent, player]);
+          scheduleRetry();
+        }, PLAYBACK_WATCHDOG_MS);
+      };
+      scheduleRetry();
+    },
+    [getPlayer, logTurnEvent]
+  );
 
   const triggerPendingPlay = useCallback(
-    (source: 'isLoaded' | 'fallback') => {
+    (source: 'isLoaded' | 'fallback' | 'preloaded') => {
       if (!pendingPlayRef.current || stateRef.current !== 'speaking') return;
+
+      const slot = activeSlotRef.current;
+      const activePlayer = getPlayer(slot);
 
       pendingPlayRef.current = null;
       if (loadFallbackTimerRef.current !== null) {
@@ -321,8 +364,8 @@ export default function VoiceScreen() {
 
       try {
         playAttemptedRef.current = true;
-        statusAtPlayRef.current = playerStatusRef.current;
-        player.play();
+        statusAtPlayRef.current = statusMapRef.current[slot];
+        activePlayer.play();
 
         if (!loggedFirstPlayDelayRef.current) {
           loggedFirstPlayDelayRef.current = true;
@@ -333,17 +376,19 @@ export default function VoiceScreen() {
           logTurnEvent(
             source === 'fallback'
               ? `play called (1.5s fallback fired, firstChunk->firstPlay=${firstPlayDelay}ms)`
-              : `play called (firstChunk->firstPlay=${firstPlayDelay}ms)`
+              : `play called (firstChunk->firstPlay=${firstPlayDelay}ms)`,
+            slot
           );
         } else {
           logTurnEvent(
             source === 'fallback'
               ? 'play called (1.5s fallback fired)'
-              : 'play called'
+              : 'play called',
+            slot
           );
         }
 
-        startPlaybackWatchdog();
+        startPlaybackWatchdog(slot);
       } catch (err) {
         setStatusNotice(
           err instanceof Error ? err.message : 'Audio playback failed.'
@@ -351,98 +396,180 @@ export default function VoiceScreen() {
         returnToListening();
       }
     },
-    [logTurnEvent, player, returnToListening, startPlaybackWatchdog]
+    [getPlayer, logTurnEvent, returnToListening, startPlaybackWatchdog]
   );
 
-  // Pre-write the next 2s segment while the current segment is actively playing
-  // so there is zero file-write delay at the segment boundary.
-  const prewriteNextSegmentIfReady = useCallback(() => {
-    if (!mountedRef.current || stateRef.current !== 'speaking') return;
-    if (!segmentActiveRef.current || !observedPlayingRef.current) return;
-    if (nextSegmentRef.current !== null) return;
+  // Preload the next segment into the IDLE player while the active player is still playing,
+  // so at the segment boundary we can call play() immediately with zero load wait.
+  const preloadIdleSegmentIfReady = useCallback(
+    (forcePartial = false) => {
+      if (!mountedRef.current || stateRef.current !== 'speaking') return;
+      if (!segmentActiveRef.current || !observedPlayingRef.current) return;
+      if (preloadedIdleRef.current !== null) return;
+      if (replyBufferedBytesRef.current === 0) return;
 
-    const sampleRate = replySampleRateRef.current;
-    const thresholdBytes = Math.round(sampleRate * 2 * SEGMENT_DURATION_SEC);
-    if (replyBufferedBytesRef.current < thresholdBytes) return;
+      const sampleRate = replySampleRateRef.current;
+      const thresholdBytes = Math.round(sampleRate * 2 * SEGMENT_DURATION_SEC);
+      if (!forcePartial && replyBufferedBytesRef.current < thresholdBytes) {
+        return;
+      }
 
-    const chunks = replyChunksRef.current;
-    replyChunksRef.current = [];
-    replyBufferedBytesRef.current = 0;
+      const chunks = replyChunksRef.current;
+      replyChunksRef.current = [];
+      replyBufferedBytesRef.current = 0;
 
-    try {
-      nextSegmentRef.current = writeTurnWavFile(chunks, sampleRate);
-    } catch {
-      // If pre-write fails, restore chunks so boundary write can still handle them
-      replyChunksRef.current = chunks;
-      replyBufferedBytesRef.current = chunks.reduce((s, c) => s + c.length, 0);
-    }
-  }, []);
+      let segmentFile: { uri: string; cleanup: () => void };
+      try {
+        segmentFile = writeTurnWavFile(chunks, sampleRate);
+      } catch {
+        // Restore chunks so boundary fallback can still handle them
+        replyChunksRef.current = chunks;
+        replyBufferedBytesRef.current = chunks.reduce(
+          (sum, c) => sum + c.length,
+          0
+        );
+        return;
+      }
 
-  // Progressive segmented playback: pre-buffer 1.5s for first segment, then play 2s segments
-  // (using pre-written files when ready), flushing any remaining partial audio on turnComplete.
+      const idleSlot = otherSlot(activeSlotRef.current);
+      const idlePlayer = getPlayer(idleSlot);
+      const prevStatus = statusMapRef.current[idleSlot];
+      const prevCleanup = wavCleanupMapRef.current[idleSlot];
+
+      try {
+        wavCleanupMapRef.current[idleSlot] = segmentFile.cleanup;
+        preloadedIdleRef.current = {
+          slot: idleSlot,
+          uri: segmentFile.uri,
+          isLoaded: false,
+          statusAtReplace: prevStatus,
+        };
+        // Load into idle player ONLY; never call play() until active player finishes
+        idlePlayer.replace({ uri: segmentFile.uri });
+        if (prevCleanup) {
+          prevCleanup();
+        }
+      } catch {
+        wavCleanupMapRef.current[idleSlot] = prevCleanup;
+        preloadedIdleRef.current = null;
+        segmentFile.cleanup();
+        replyChunksRef.current = chunks;
+        replyBufferedBytesRef.current = chunks.reduce(
+          (sum, c) => sum + c.length,
+          0
+        );
+      }
+    },
+    [getPlayer]
+  );
+
+  // Progressive segmented playback alternating player A and player B:
+  // pre-buffer 1.5s for first segment (player A), then 2s segments preloaded into the idle player,
+  // flushing any remaining partial audio on turnComplete.
   const startNextSegmentIfReady = useCallback(
     (forcePartial: boolean) => {
       if (!mountedRef.current || stateRef.current !== 'speaking') return;
       if (segmentActiveRef.current) return;
 
-      const sampleRate = replySampleRateRef.current;
-      let segmentFile = nextSegmentRef.current;
-      if (segmentFile !== null) {
-        nextSegmentRef.current = null;
-      } else {
-        if (replyBufferedBytesRef.current === 0) {
-          if (
-            turnCompleteRef.current &&
-            nextSegmentRef.current === null &&
-            !segmentActiveRef.current
-          ) {
-            returnToListening();
-          }
-          return;
-        }
+      const targetSlot: PlayerSlot = hasPlayedFirstSegmentRef.current
+        ? otherSlot(activeSlotRef.current)
+        : 'A';
 
-        const minSec = hasPlayedFirstSegmentRef.current
-          ? SEGMENT_DURATION_SEC
-          : FIRST_SEGMENT_MIN_SEC;
-        const thresholdBytes = Math.round(sampleRate * 2 * minSec);
-
-        if (!forcePartial && replyBufferedBytesRef.current < thresholdBytes) {
-          return;
-        }
-
-        const chunks = replyChunksRef.current;
-        replyChunksRef.current = [];
-        replyBufferedBytesRef.current = 0;
-
-        try {
-          segmentFile = writeTurnWavFile(chunks, sampleRate);
-        } catch (err) {
-          setStatusNotice(
-            err instanceof Error ? err.message : 'Audio playback failed.'
-          );
-          returnToListening();
-          return;
-        }
-      }
-
-      try {
+      // Fast path: the next segment is already preloaded into the idle player
+      const preloaded = preloadedIdleRef.current;
+      if (preloaded && preloaded.slot === targetSlot) {
+        preloadedIdleRef.current = null;
         clearPlaybackTimers(true);
-        const prevCleanup = wavCleanupRef.current;
-        const { uri, cleanup } = segmentFile;
-        wavCleanupRef.current = cleanup;
 
+        activeSlotRef.current = targetSlot;
         hasPlayedFirstSegmentRef.current = true;
         segmentActiveRef.current = true;
         playAttemptedRef.current = false;
         observedPlayingRef.current = false;
-        statusAtReplaceRef.current = playerStatusRef.current;
+        statusAtReplaceRef.current = preloaded.statusAtReplace;
+        statusAtPlayRef.current = null;
+        pendingPlayRef.current = { uri: preloaded.uri, at: Date.now() };
+        armSafetyTimer('speaking');
+
+        const liveStatus = statusMapRef.current[targetSlot];
+        const isAlreadyLoaded =
+          preloaded.isLoaded ||
+          (liveStatus !== preloaded.statusAtReplace &&
+            liveStatus.isLoaded &&
+            !liveStatus.didJustFinish &&
+            liveStatus.currentTime < 0.1);
+
+        if (isAlreadyLoaded) {
+          triggerPendingPlay('preloaded');
+        } else {
+          const uri = preloaded.uri;
+          loadFallbackTimerRef.current = setTimeout(() => {
+            loadFallbackTimerRef.current = null;
+            if (pendingPlayRef.current?.uri === uri) {
+              triggerPendingPlay('fallback');
+            }
+          }, LOAD_FALLBACK_MS);
+        }
+        return;
+      }
+
+      // Fallback path: first segment of a turn, or buffer was short at boundary
+      if (replyBufferedBytesRef.current === 0) {
+        if (
+          turnCompleteRef.current &&
+          preloadedIdleRef.current === null &&
+          !segmentActiveRef.current
+        ) {
+          returnToListening();
+        }
+        return;
+      }
+
+      const sampleRate = replySampleRateRef.current;
+      const minSec = hasPlayedFirstSegmentRef.current
+        ? SEGMENT_DURATION_SEC
+        : FIRST_SEGMENT_MIN_SEC;
+      const thresholdBytes = Math.round(sampleRate * 2 * minSec);
+
+      if (!forcePartial && replyBufferedBytesRef.current < thresholdBytes) {
+        return;
+      }
+
+      const chunks = replyChunksRef.current;
+      replyChunksRef.current = [];
+      replyBufferedBytesRef.current = 0;
+
+      let segmentFile: { uri: string; cleanup: () => void };
+      try {
+        segmentFile = writeTurnWavFile(chunks, sampleRate);
+      } catch (err) {
+        setStatusNotice(
+          err instanceof Error ? err.message : 'Audio playback failed.'
+        );
+        returnToListening();
+        return;
+      }
+
+      try {
+        clearPlaybackTimers(true);
+        const targetPlayer = getPlayer(targetSlot);
+        const prevCleanup = wavCleanupMapRef.current[targetSlot];
+        const { uri, cleanup } = segmentFile;
+        wavCleanupMapRef.current[targetSlot] = cleanup;
+
+        activeSlotRef.current = targetSlot;
+        hasPlayedFirstSegmentRef.current = true;
+        segmentActiveRef.current = true;
+        playAttemptedRef.current = false;
+        observedPlayingRef.current = false;
+        statusAtReplaceRef.current = statusMapRef.current[targetSlot];
         statusAtPlayRef.current = null;
         pendingPlayRef.current = { uri, at: Date.now() };
 
-        // Load-aware play: replace first, delete previous segment file after replace,
+        // Load-aware play: replace first, delete previous file for this slot after replace,
         // and play once isLoaded arrives (with 1.5s fallback).
-        player.replace({ uri });
-        logTurnEvent('replace called');
+        targetPlayer.replace({ uri });
+        logTurnEvent('replace called', targetSlot);
         if (prevCleanup) {
           prevCleanup();
         }
@@ -466,8 +593,8 @@ export default function VoiceScreen() {
     [
       armSafetyTimer,
       clearPlaybackTimers,
+      getPlayer,
       logTurnEvent,
-      player,
       returnToListening,
       triggerPendingPlay,
     ]
@@ -616,75 +743,111 @@ export default function VoiceScreen() {
     };
   }, [clearReplyAudio, clearSafetyTimer, stream]);
 
-  // Monitor load readiness, playing observation, and segment-chain completion on the single player
+  // Monitor idle-player preload readiness, active-player load/playing observation,
+  // and segment-chain completion across alternating player A and player B.
   useEffect(() => {
     if (voiceState !== 'speaking') return;
 
-    if (playerStatus.error) {
-      setStatusNotice(`Playback error: ${playerStatus.error}`);
+    // 1. Track load completion on the preloaded idle player (never plays until boundary)
+    const preloaded = preloadedIdleRef.current;
+    if (preloaded && !preloaded.isLoaded) {
+      const idleStatus = statusMapRef.current[preloaded.slot];
+      if (
+        idleStatus !== preloaded.statusAtReplace &&
+        idleStatus.isLoaded &&
+        !idleStatus.didJustFinish &&
+        idleStatus.currentTime < 0.1
+      ) {
+        preloaded.isLoaded = true;
+      }
+    }
+
+    // 2. Monitor the currently active player
+    const activeSlot = activeSlotRef.current;
+    const activePlayer = getPlayer(activeSlot);
+    const activeStatus = statusMapRef.current[activeSlot];
+
+    if (activeStatus.error) {
+      setStatusNotice(`Playback error: ${activeStatus.error}`);
       returnToListening();
       return;
     }
 
-    // Ignore stale status object carried over from before player.replace()
+    // Ignore stale status object carried over from before activePlayer.replace()
     if (
       statusAtReplaceRef.current !== null &&
-      playerStatus === statusAtReplaceRef.current
+      activeStatus === statusAtReplaceRef.current
     ) {
       return;
     }
 
     // Load-aware playback: start once the replaced segment finishes loading
-    if (pendingPlayRef.current && playerStatus.isLoaded) {
-      logTurnEvent('isLoaded became true');
+    if (
+      pendingPlayRef.current &&
+      activeStatus.isLoaded &&
+      !activeStatus.didJustFinish &&
+      activeStatus.currentTime < 0.1
+    ) {
+      logTurnEvent('isLoaded became true', activeSlot);
       triggerPendingPlay('isLoaded');
       return;
     }
 
     if (
       playAttemptedRef.current &&
-      playerStatus.playing &&
+      activeStatus.playing &&
       !observedPlayingRef.current
     ) {
       observedPlayingRef.current = true;
-      logTurnEvent('playing observed');
+      logTurnEvent('playing observed', activeSlot);
       if (watchdogTimerRef.current !== null) {
         clearTimeout(watchdogTimerRef.current);
         watchdogTimerRef.current = null;
       }
-      prewriteNextSegmentIfReady();
+      preloadIdleSegmentIfReady(turnCompleteRef.current);
     }
 
     // Segment finish detection: didJustFinish, position check, or backup signal
-    // (playing was observed earlier and player.playing is now false).
-    // Return to Listening only when turnComplete is true AND no audio is buffered/pre-written/active.
+    // (playing was observed earlier and activePlayer.playing is now false).
+    // Return to Listening only when turnComplete is true AND no audio is buffered/preloaded/active.
     if (
       segmentActiveRef.current &&
       playAttemptedRef.current &&
-      playerStatus !== statusAtPlayRef.current
+      activeStatus !== statusAtPlayRef.current
     ) {
       const reachedEndByPosition =
-        playerStatus.duration > 0 &&
-        playerStatus.currentTime >= playerStatus.duration - 0.05;
+        activeStatus.duration > 0 &&
+        activeStatus.currentTime >= activeStatus.duration - 0.02;
       const stoppedAfterPlaying =
-        observedPlayingRef.current && !playerStatus.playing && !player.playing;
+        observedPlayingRef.current &&
+        !activeStatus.playing &&
+        !activePlayer.playing;
 
       if (
-        playerStatus.didJustFinish ||
+        activeStatus.didJustFinish ||
         reachedEndByPosition ||
         stoppedAfterPlaying
       ) {
-        logTurnEvent('didJustFinish observed');
+        if (activePlayer.playing) {
+          try {
+            activePlayer.pause();
+          } catch {
+            // Ignore pause errors
+          }
+        }
+        logTurnEvent('didJustFinish observed', activeSlot);
         clearPlaybackTimers(true);
         segmentActiveRef.current = false;
         playAttemptedRef.current = false;
         observedPlayingRef.current = false;
         pendingPlayRef.current = null;
+        statusAtReplaceRef.current = null;
+        statusAtPlayRef.current = null;
 
         if (
           turnCompleteRef.current &&
           replyBufferedBytesRef.current === 0 &&
-          nextSegmentRef.current === null &&
+          preloadedIdleRef.current === null &&
           !segmentActiveRef.current
         ) {
           returnToListening();
@@ -695,11 +858,12 @@ export default function VoiceScreen() {
     }
   }, [
     voiceState,
-    player,
-    playerStatus,
+    statusA,
+    statusB,
+    getPlayer,
     clearPlaybackTimers,
     logTurnEvent,
-    prewriteNextSegmentIfReady,
+    preloadIdleSegmentIfReady,
     returnToListening,
     startNextSegmentIfReady,
     triggerPendingPlay,
@@ -762,9 +926,12 @@ export default function VoiceScreen() {
             turnCompleteRef.current = false;
             segmentActiveRef.current = false;
             hasPlayedFirstSegmentRef.current = false;
+            activeSlotRef.current = 'A';
             pendingPlayRef.current = null;
             playAttemptedRef.current = false;
             observedPlayingRef.current = false;
+            statusAtReplaceRef.current = null;
+            statusAtPlayRef.current = null;
             setStatusNotice(null);
             setUserTranscript(null);
             setReplyTranscript(null);
@@ -774,7 +941,7 @@ export default function VoiceScreen() {
           replyChunksRef.current.push(pcmBytes);
           replyBufferedBytesRef.current += pcmBytes.length;
           if (segmentActiveRef.current) {
-            prewriteNextSegmentIfReady();
+            preloadIdleSegmentIfReady(turnCompleteRef.current);
           } else {
             startNextSegmentIfReady(turnCompleteRef.current);
           }
@@ -796,16 +963,15 @@ export default function VoiceScreen() {
           logTurnEvent('turnComplete received');
           turnCompleteRef.current = true;
 
-          if (!segmentActiveRef.current) {
-            if (
-              turnCompleteRef.current &&
-              replyBufferedBytesRef.current === 0 &&
-              nextSegmentRef.current === null
-            ) {
-              returnToListening();
-            } else {
-              startNextSegmentIfReady(true);
-            }
+          if (segmentActiveRef.current) {
+            preloadIdleSegmentIfReady(true);
+          } else if (
+            replyBufferedBytesRef.current === 0 &&
+            preloadedIdleRef.current === null
+          ) {
+            returnToListening();
+          } else {
+            startNextSegmentIfReady(true);
           }
         },
         onInterrupted: () => {
@@ -852,7 +1018,7 @@ export default function VoiceScreen() {
     setMutedSynced,
     setStateSynced,
     armSafetyTimer,
-    prewriteNextSegmentIfReady,
+    preloadIdleSegmentIfReady,
     startNextSegmentIfReady,
     returnToListening,
     stopSession,
