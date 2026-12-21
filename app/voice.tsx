@@ -36,8 +36,9 @@ const BAR_WEIGHTS = [0.5, 0.74, 0.92, 1.0, 0.92, 0.74, 0.5];
 
 // Fixed loud threshold ONLY for barge-in (interrupting assistant playback)
 const BARGE_IN_RMS = 0.02;
-// Progressive streaming segment duration (~0.5 seconds of PCM per segment)
-const SEGMENT_DURATION_SEC = 0.5;
+// Progressive streaming segment durations (pre-buffer 1.5s first, then 2.0s segments)
+const FIRST_SEGMENT_MIN_SEC = 1.5;
+const SEGMENT_DURATION_SEC = 2.0;
 // Safety-net timer (30s) so the screen can never stay stuck
 const SAFETY_TIMEOUT_MS = 30000;
 // Load fallback & playback watchdog timings
@@ -69,7 +70,11 @@ export default function VoiceScreen() {
   const replySampleRateRef = useRef<number>(24000);
   const turnCompleteRef = useRef<boolean>(false);
   const segmentActiveRef = useRef<boolean>(false);
+  const hasPlayedFirstSegmentRef = useRef<boolean>(false);
   const wavCleanupRef = useRef<(() => void) | null>(null);
+  const nextSegmentRef = useRef<{ uri: string; cleanup: () => void } | null>(
+    null
+  );
 
   // Load-aware playback, timing & watchdog refs
   const turnStartAtRef = useRef<number>(0);
@@ -131,7 +136,7 @@ export default function VoiceScreen() {
     }
   }, []);
 
-  const clearPlaybackTimers = useCallback(() => {
+  const clearPlaybackTimers = useCallback((keepPrewritten = false) => {
     if (loadFallbackTimerRef.current !== null) {
       clearTimeout(loadFallbackTimerRef.current);
       loadFallbackTimerRef.current = null;
@@ -139,6 +144,10 @@ export default function VoiceScreen() {
     if (watchdogTimerRef.current !== null) {
       clearTimeout(watchdogTimerRef.current);
       watchdogTimerRef.current = null;
+    }
+    if (!keepPrewritten && nextSegmentRef.current) {
+      nextSegmentRef.current.cleanup();
+      nextSegmentRef.current = null;
     }
   }, []);
 
@@ -190,6 +199,7 @@ export default function VoiceScreen() {
     replyBufferedBytesRef.current = 0;
     turnCompleteRef.current = false;
     segmentActiveRef.current = false;
+    hasPlayedFirstSegmentRef.current = false;
     firstAudioChunkAtRef.current = 0;
     loggedFirstPlayDelayRef.current = false;
     pendingPlayRef.current = null;
@@ -349,37 +359,80 @@ export default function VoiceScreen() {
     [logTurnEvent, player, returnToListening, startPlaybackWatchdog]
   );
 
-  // Progressive segmented playback: play ~0.5s segments as chunks arrive,
-  // flushing any remaining partial audio on turnComplete.
+  // Pre-write the next 2s segment while the current segment is actively playing
+  // so there is zero file-write delay at the segment boundary.
+  const prewriteNextSegmentIfReady = useCallback(() => {
+    if (!mountedRef.current || stateRef.current !== 'speaking') return;
+    if (!segmentActiveRef.current || !observedPlayingRef.current) return;
+    if (nextSegmentRef.current !== null) return;
+
+    const sampleRate = replySampleRateRef.current;
+    const thresholdBytes = Math.round(sampleRate * 2 * SEGMENT_DURATION_SEC);
+    if (replyBufferedBytesRef.current < thresholdBytes) return;
+
+    const chunks = replyChunksRef.current;
+    replyChunksRef.current = [];
+    replyBufferedBytesRef.current = 0;
+
+    try {
+      nextSegmentRef.current = writeTurnWavFile(chunks, sampleRate);
+    } catch {
+      // If pre-write fails, restore chunks so boundary write can still handle them
+      replyChunksRef.current = chunks;
+      replyBufferedBytesRef.current = chunks.reduce((s, c) => s + c.length, 0);
+    }
+  }, []);
+
+  // Progressive segmented playback: pre-buffer 1.5s for first segment, then play 2s segments
+  // (using pre-written files when ready), flushing any remaining partial audio on turnComplete.
   const startNextSegmentIfReady = useCallback(
     (forcePartial: boolean) => {
       if (!mountedRef.current || stateRef.current !== 'speaking') return;
       if (segmentActiveRef.current) return;
 
       const sampleRate = replySampleRateRef.current;
-      const thresholdBytes = Math.round(sampleRate * 2 * SEGMENT_DURATION_SEC);
-
-      if (replyBufferedBytesRef.current === 0) {
-        if (turnCompleteRef.current) {
-          returnToListening();
+      let segmentFile = nextSegmentRef.current;
+      if (segmentFile !== null) {
+        nextSegmentRef.current = null;
+      } else {
+        if (replyBufferedBytesRef.current === 0) {
+          if (turnCompleteRef.current) {
+            returnToListening();
+          }
+          return;
         }
-        return;
-      }
 
-      if (!forcePartial && replyBufferedBytesRef.current < thresholdBytes) {
-        return;
-      }
+        const minSec = hasPlayedFirstSegmentRef.current
+          ? SEGMENT_DURATION_SEC
+          : FIRST_SEGMENT_MIN_SEC;
+        const thresholdBytes = Math.round(sampleRate * 2 * minSec);
 
-      const chunks = replyChunksRef.current;
-      replyChunksRef.current = [];
-      replyBufferedBytesRef.current = 0;
+        if (!forcePartial && replyBufferedBytesRef.current < thresholdBytes) {
+          return;
+        }
+
+        const chunks = replyChunksRef.current;
+        replyChunksRef.current = [];
+        replyBufferedBytesRef.current = 0;
+
+        try {
+          segmentFile = writeTurnWavFile(chunks, sampleRate);
+        } catch (err) {
+          setStatusNotice(
+            err instanceof Error ? err.message : 'Audio playback failed.'
+          );
+          returnToListening();
+          return;
+        }
+      }
 
       try {
-        clearPlaybackTimers();
+        clearPlaybackTimers(true);
         const prevCleanup = wavCleanupRef.current;
-        const { uri, cleanup } = writeTurnWavFile(chunks, sampleRate);
+        const { uri, cleanup } = segmentFile;
         wavCleanupRef.current = cleanup;
 
+        hasPlayedFirstSegmentRef.current = true;
         segmentActiveRef.current = true;
         playAttemptedRef.current = false;
         observedPlayingRef.current = false;
@@ -404,6 +457,7 @@ export default function VoiceScreen() {
 
         armSafetyTimer('speaking');
       } catch (err) {
+        segmentFile.cleanup();
         setStatusNotice(
           err instanceof Error ? err.message : 'Audio playback failed.'
         );
@@ -598,6 +652,7 @@ export default function VoiceScreen() {
         clearTimeout(watchdogTimerRef.current);
         watchdogTimerRef.current = null;
       }
+      prewriteNextSegmentIfReady();
     }
 
     // Segment finish detection: advance chain to next buffered segment, or return to listening
@@ -613,13 +668,16 @@ export default function VoiceScreen() {
 
       if (playerStatus.didJustFinish || reachedEndByPosition) {
         logTurnEvent('didJustFinish observed');
-        clearPlaybackTimers();
+        clearPlaybackTimers(true);
         segmentActiveRef.current = false;
         playAttemptedRef.current = false;
         observedPlayingRef.current = false;
         pendingPlayRef.current = null;
 
-        if (replyBufferedBytesRef.current > 0) {
+        if (
+          nextSegmentRef.current !== null ||
+          replyBufferedBytesRef.current > 0
+        ) {
           startNextSegmentIfReady(turnCompleteRef.current);
         } else if (turnCompleteRef.current) {
           returnToListening();
@@ -631,6 +689,7 @@ export default function VoiceScreen() {
     playerStatus,
     clearPlaybackTimers,
     logTurnEvent,
+    prewriteNextSegmentIfReady,
     returnToListening,
     startNextSegmentIfReady,
     triggerPendingPlay,
@@ -688,10 +747,12 @@ export default function VoiceScreen() {
               `first audio chunk received (lastMic->firstChunk=${micToFirstChunk}ms)`
             );
 
+            clearPlaybackTimers();
             replyChunksRef.current = [];
             replyBufferedBytesRef.current = 0;
             turnCompleteRef.current = false;
             segmentActiveRef.current = false;
+            hasPlayedFirstSegmentRef.current = false;
             pendingPlayRef.current = null;
             playAttemptedRef.current = false;
             observedPlayingRef.current = false;
@@ -703,7 +764,11 @@ export default function VoiceScreen() {
           }
           replyChunksRef.current.push(pcmBytes);
           replyBufferedBytesRef.current += pcmBytes.length;
-          startNextSegmentIfReady(turnCompleteRef.current);
+          if (segmentActiveRef.current) {
+            prewriteNextSegmentIfReady();
+          } else {
+            startNextSegmentIfReady(turnCompleteRef.current);
+          }
         },
         onUserTranscript: (chunk) => {
           if (!mountedRef.current) return;
@@ -723,7 +788,10 @@ export default function VoiceScreen() {
           turnCompleteRef.current = true;
 
           if (!segmentActiveRef.current) {
-            if (replyBufferedBytesRef.current > 0) {
+            if (
+              nextSegmentRef.current !== null ||
+              replyBufferedBytesRef.current > 0
+            ) {
               startNextSegmentIfReady(true);
             } else {
               returnToListening();
@@ -769,10 +837,12 @@ export default function VoiceScreen() {
     permissionStatus,
     clearSafetyTimer,
     clearReplyAudio,
+    clearPlaybackTimers,
     logTurnEvent,
     setMutedSynced,
     setStateSynced,
     armSafetyTimer,
+    prewriteNextSegmentIfReady,
     startNextSegmentIfReady,
     returnToListening,
     stopSession,
