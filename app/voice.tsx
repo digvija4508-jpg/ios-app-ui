@@ -53,11 +53,13 @@ export default function VoiceScreen() {
     PermissionStatus.UNDETERMINED
   );
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
+  const [isMuted, setIsMuted] = useState<boolean>(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [userTranscript, setUserTranscript] = useState<string | null>(null);
   const [replyTranscript, setReplyTranscript] = useState<string | null>(null);
 
   const stateRef = useRef<VoiceState>('idle');
+  const isMutedRef = useRef<boolean>(false);
   const mountedRef = useRef(true);
   const clientRef = useRef(new GeminiLiveStreamingClient());
 
@@ -112,6 +114,13 @@ export default function VoiceScreen() {
     stateRef.current = next;
     if (mountedRef.current) {
       setVoiceState(next);
+    }
+  }, []);
+
+  const setMutedSynced = useCallback((next: boolean) => {
+    isMutedRef.current = next;
+    if (mountedRef.current) {
+      setIsMuted(next);
     }
   }, []);
 
@@ -437,6 +446,8 @@ export default function VoiceScreen() {
   // Stream every mic buffer straight to Gemini Live; handle fixed-threshold barge-in while speaking
   const handleMicBuffer = useCallback(
     (buffer: AudioStreamBuffer) => {
+      if (isMutedRef.current) return;
+
       const current = stateRef.current;
       if (current !== 'listening' && current !== 'speaking') return;
 
@@ -516,9 +527,17 @@ export default function VoiceScreen() {
       clientRef.current.close();
       clearReplyAudio();
       resetVisuals();
+      setMutedSynced(false);
       setStateSynced(nextState);
     },
-    [clearReplyAudio, clearSafetyTimer, resetVisuals, setStateSynced, stream]
+    [
+      clearReplyAudio,
+      clearSafetyTimer,
+      resetVisuals,
+      setMutedSynced,
+      setStateSynced,
+      stream,
+    ]
   );
 
   stopSessionRef.current = stopSession;
@@ -621,6 +640,7 @@ export default function VoiceScreen() {
     setStatusNotice(null);
     setUserTranscript(null);
     setReplyTranscript(null);
+    setMutedSynced(false);
     connectionLostHandledRef.current = false;
 
     if (!geminiApiKey.trim()) {
@@ -750,6 +770,7 @@ export default function VoiceScreen() {
     clearSafetyTimer,
     clearReplyAudio,
     logTurnEvent,
+    setMutedSynced,
     setStateSynced,
     armSafetyTimer,
     startNextSegmentIfReady,
@@ -764,6 +785,14 @@ export default function VoiceScreen() {
     } else if (voiceState === 'listening' && statusNotice) {
       setStatusNotice(null);
       clearSafetyTimer();
+    }
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !isMutedRef.current;
+    setMutedSynced(nextMuted);
+    if (nextMuted && stateRef.current === 'listening') {
+      resetVisuals();
     }
   };
 
@@ -787,6 +816,12 @@ export default function VoiceScreen() {
     if (isMissingApiKey) return 'Gemini API key needed';
     if (isPermissionUndetermined && voiceState === 'idle') {
       return 'Tap the mic to start';
+    }
+    if (
+      (voiceState === 'listening' || voiceState === 'speaking') &&
+      isMuted
+    ) {
+      return 'Muted - tap to unmute';
     }
     switch (voiceState) {
       case 'listening':
@@ -909,6 +944,29 @@ export default function VoiceScreen() {
         <Text style={[styles.stateText, { color: colors.text }]}>
           {getStateLabel()}
         </Text>
+
+        {(voiceState === 'listening' || voiceState === 'speaking') && (
+          <Pressable
+            onPress={handleToggleMute}
+            style={({ pressed }) => [
+              styles.muteButton,
+              {
+                backgroundColor: isMuted ? colors.destructive : colors.accent,
+                opacity: pressed ? 0.8 : 1,
+              },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel={
+              isMuted ? 'Unmute microphone' : 'Mute microphone'
+            }
+          >
+            <Ionicons
+              name={isMuted ? 'mic-off' : 'mic'}
+              size={26}
+              color={colors.userBubbleText}
+            />
+          </Pressable>
+        )}
 
         {isPermissionDenied && (
           <View style={styles.promptBlock}>
@@ -1104,6 +1162,13 @@ const styles = StyleSheet.create({
   stateText: {
     fontSize: 24,
     fontWeight: '600',
+  },
+  muteButton: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   promptBlock: {
     alignItems: 'center',
