@@ -36,6 +36,8 @@ const BAR_WEIGHTS = [0.5, 0.74, 0.92, 1.0, 0.92, 0.74, 0.5];
 
 // Fixed loud threshold ONLY for barge-in (interrupting assistant playback)
 const BARGE_IN_RMS = 0.02;
+// Progressive streaming segment duration (~0.5 seconds of PCM per segment)
+const SEGMENT_DURATION_SEC = 0.5;
 // Safety-net timer (30s) so the screen can never stay stuck
 const SAFETY_TIMEOUT_MS = 30000;
 // Load fallback & playback watchdog timings
@@ -59,14 +61,19 @@ export default function VoiceScreen() {
   const mountedRef = useRef(true);
   const clientRef = useRef(new GeminiLiveStreamingClient());
 
-  // One continuous reply buffer & cleanup for the single player
+  // Progressive segmented reply playback refs for the single player
   const replyChunksRef = useRef<Uint8Array[]>([]);
+  const replyBufferedBytesRef = useRef<number>(0);
   const replySampleRateRef = useRef<number>(24000);
   const turnCompleteRef = useRef<boolean>(false);
+  const segmentActiveRef = useRef<boolean>(false);
   const wavCleanupRef = useRef<(() => void) | null>(null);
 
-  // Load-aware playback & watchdog refs
+  // Load-aware playback, timing & watchdog refs
   const turnStartAtRef = useRef<number>(0);
+  const lastMicSentAtRef = useRef<number>(0);
+  const firstAudioChunkAtRef = useRef<number>(0);
+  const loggedFirstPlayDelayRef = useRef<boolean>(false);
   const pendingPlayRef = useRef<{ uri: string; at: number } | null>(null);
   const playAttemptedRef = useRef<boolean>(false);
   const observedPlayingRef = useRef<boolean>(false);
@@ -171,7 +178,11 @@ export default function VoiceScreen() {
   const clearReplyAudio = useCallback(() => {
     clearPlaybackTimers();
     replyChunksRef.current = [];
+    replyBufferedBytesRef.current = 0;
     turnCompleteRef.current = false;
+    segmentActiveRef.current = false;
+    firstAudioChunkAtRef.current = 0;
+    loggedFirstPlayDelayRef.current = false;
     pendingPlayRef.current = null;
     playAttemptedRef.current = false;
     observedPlayingRef.current = false;
@@ -251,6 +262,7 @@ export default function VoiceScreen() {
       if (
         !mountedRef.current ||
         stateRef.current !== 'speaking' ||
+        !segmentActiveRef.current ||
         observedPlayingRef.current ||
         player.playing
       ) {
@@ -271,6 +283,7 @@ export default function VoiceScreen() {
         if (
           !mountedRef.current ||
           stateRef.current !== 'speaking' ||
+          !segmentActiveRef.current ||
           observedPlayingRef.current ||
           player.playing
         ) {
@@ -296,11 +309,26 @@ export default function VoiceScreen() {
         playAttemptedRef.current = true;
         statusAtPlayRef.current = playerStatusRef.current;
         player.play();
-        logTurnEvent(
-          source === 'fallback'
-            ? 'play called (1.5s fallback fired)'
-            : 'play called'
-        );
+
+        if (!loggedFirstPlayDelayRef.current) {
+          loggedFirstPlayDelayRef.current = true;
+          const firstPlayDelay =
+            firstAudioChunkAtRef.current > 0
+              ? Date.now() - firstAudioChunkAtRef.current
+              : 0;
+          logTurnEvent(
+            source === 'fallback'
+              ? `play called (1.5s fallback fired, firstChunk->firstPlay=${firstPlayDelay}ms)`
+              : `play called (firstChunk->firstPlay=${firstPlayDelay}ms)`
+          );
+        } else {
+          logTurnEvent(
+            source === 'fallback'
+              ? 'play called (1.5s fallback fired)'
+              : 'play called'
+          );
+        }
+
         startPlaybackWatchdog();
       } catch (err) {
         setStatusNotice(
@@ -310,6 +338,77 @@ export default function VoiceScreen() {
       }
     },
     [logTurnEvent, player, returnToListening, startPlaybackWatchdog]
+  );
+
+  // Progressive segmented playback: play ~0.5s segments as chunks arrive,
+  // flushing any remaining partial audio on turnComplete.
+  const startNextSegmentIfReady = useCallback(
+    (forcePartial: boolean) => {
+      if (!mountedRef.current || stateRef.current !== 'speaking') return;
+      if (segmentActiveRef.current) return;
+
+      const sampleRate = replySampleRateRef.current;
+      const thresholdBytes = Math.round(sampleRate * 2 * SEGMENT_DURATION_SEC);
+
+      if (replyBufferedBytesRef.current === 0) {
+        if (turnCompleteRef.current) {
+          returnToListening();
+        }
+        return;
+      }
+
+      if (!forcePartial && replyBufferedBytesRef.current < thresholdBytes) {
+        return;
+      }
+
+      const chunks = replyChunksRef.current;
+      replyChunksRef.current = [];
+      replyBufferedBytesRef.current = 0;
+
+      try {
+        clearPlaybackTimers();
+        const prevCleanup = wavCleanupRef.current;
+        const { uri, cleanup } = writeTurnWavFile(chunks, sampleRate);
+        wavCleanupRef.current = cleanup;
+
+        segmentActiveRef.current = true;
+        playAttemptedRef.current = false;
+        observedPlayingRef.current = false;
+        statusAtReplaceRef.current = playerStatusRef.current;
+        statusAtPlayRef.current = null;
+        pendingPlayRef.current = { uri, at: Date.now() };
+
+        // Load-aware play: replace first, delete previous segment file after replace,
+        // and play once isLoaded arrives (with 1.5s fallback).
+        player.replace({ uri });
+        logTurnEvent('replace called');
+        if (prevCleanup) {
+          prevCleanup();
+        }
+
+        loadFallbackTimerRef.current = setTimeout(() => {
+          loadFallbackTimerRef.current = null;
+          if (pendingPlayRef.current?.uri === uri) {
+            triggerPendingPlay('fallback');
+          }
+        }, LOAD_FALLBACK_MS);
+
+        armSafetyTimer('speaking');
+      } catch (err) {
+        setStatusNotice(
+          err instanceof Error ? err.message : 'Audio playback failed.'
+        );
+        returnToListening();
+      }
+    },
+    [
+      armSafetyTimer,
+      clearPlaybackTimers,
+      logTurnEvent,
+      player,
+      returnToListening,
+      triggerPendingPlay,
+    ]
   );
 
   // Subtle breathing pulse while speaking
@@ -370,6 +469,7 @@ export default function VoiceScreen() {
           setStatusNotice(null);
           turnStartAtRef.current = Date.now();
           setStateSynced('listening');
+          lastMicSentAtRef.current = Date.now();
           clientRef.current.sendPcmChunk(pcmBytes);
           armSafetyTimer('listening');
         }
@@ -378,6 +478,7 @@ export default function VoiceScreen() {
 
       // Listening: stream every buffer immediately; server decides end-of-speech
       animateBars(rms);
+      lastMicSentAtRef.current = Date.now();
       clientRef.current.sendPcmChunk(pcmBytes);
 
       // Arm 30s safety net only once speech is heard (so quiet silence stays peacefully on Listening)
@@ -442,7 +543,7 @@ export default function VoiceScreen() {
     };
   }, [clearReplyAudio, clearSafetyTimer, stream]);
 
-  // Monitor load readiness, playing observation, and finish detection on the single reply player
+  // Monitor load readiness, playing observation, and segment-chain completion on the single player
   useEffect(() => {
     if (voiceState !== 'speaking') return;
 
@@ -460,14 +561,18 @@ export default function VoiceScreen() {
       return;
     }
 
-    // Fault 1 fix: start playback once the replaced source finishes loading
+    // Load-aware playback: start once the replaced segment finishes loading
     if (pendingPlayRef.current && playerStatus.isLoaded) {
       logTurnEvent('isLoaded became true');
       triggerPendingPlay('isLoaded');
       return;
     }
 
-    if (playAttemptedRef.current && playerStatus.playing && !observedPlayingRef.current) {
+    if (
+      playAttemptedRef.current &&
+      playerStatus.playing &&
+      !observedPlayingRef.current
+    ) {
       observedPlayingRef.current = true;
       logTurnEvent('playing observed');
       if (watchdogTimerRef.current !== null) {
@@ -476,10 +581,10 @@ export default function VoiceScreen() {
       }
     }
 
-    // Fault 3 fix: finish detection does not require observing playing=true,
-    // plus position-based backup (within 50ms of duration)
+    // Segment finish detection: advance chain to next buffered segment, or return to listening
+    // only after turnComplete received AND no segments buffered AND current segment finished.
     if (
-      turnCompleteRef.current &&
+      segmentActiveRef.current &&
       playAttemptedRef.current &&
       playerStatus !== statusAtPlayRef.current
     ) {
@@ -489,14 +594,26 @@ export default function VoiceScreen() {
 
       if (playerStatus.didJustFinish || reachedEndByPosition) {
         logTurnEvent('didJustFinish observed');
-        returnToListening();
+        clearPlaybackTimers();
+        segmentActiveRef.current = false;
+        playAttemptedRef.current = false;
+        observedPlayingRef.current = false;
+        pendingPlayRef.current = null;
+
+        if (replyBufferedBytesRef.current > 0) {
+          startNextSegmentIfReady(turnCompleteRef.current);
+        } else if (turnCompleteRef.current) {
+          returnToListening();
+        }
       }
     }
   }, [
     voiceState,
     playerStatus,
+    clearPlaybackTimers,
     logTurnEvent,
     returnToListening,
+    startNextSegmentIfReady,
     triggerPendingPlay,
   ]);
 
@@ -539,11 +656,22 @@ export default function VoiceScreen() {
           if (!mountedRef.current) return;
           replySampleRateRef.current = sampleRate;
           if (stateRef.current !== 'speaking') {
+            const now = Date.now();
             if (turnStartAtRef.current === 0) {
-              turnStartAtRef.current = Date.now();
+              turnStartAtRef.current = now;
             }
+            firstAudioChunkAtRef.current = now;
+            loggedFirstPlayDelayRef.current = false;
+            const micToFirstChunk =
+              lastMicSentAtRef.current > 0 ? now - lastMicSentAtRef.current : 0;
+            logTurnEvent(
+              `first audio chunk received (lastMic->firstChunk=${micToFirstChunk}ms)`
+            );
+
             replyChunksRef.current = [];
+            replyBufferedBytesRef.current = 0;
             turnCompleteRef.current = false;
+            segmentActiveRef.current = false;
             pendingPlayRef.current = null;
             playAttemptedRef.current = false;
             observedPlayingRef.current = false;
@@ -554,6 +682,8 @@ export default function VoiceScreen() {
             armSafetyTimer('speaking');
           }
           replyChunksRef.current.push(pcmBytes);
+          replyBufferedBytesRef.current += pcmBytes.length;
+          startNextSegmentIfReady(turnCompleteRef.current);
         },
         onUserTranscript: (chunk) => {
           if (!mountedRef.current) return;
@@ -570,53 +700,14 @@ export default function VoiceScreen() {
         onTurnComplete: () => {
           if (!mountedRef.current) return;
           logTurnEvent('turnComplete received');
-
-          const chunks = replyChunksRef.current;
-          replyChunksRef.current = [];
           turnCompleteRef.current = true;
 
-          if (chunks.length === 0) {
-            returnToListening();
-            return;
-          }
-
-          try {
-            clearPlaybackTimers();
-            const prevCleanup = wavCleanupRef.current;
-            const { uri, cleanup } = writeTurnWavFile(
-              chunks,
-              replySampleRateRef.current
-            );
-            wavCleanupRef.current = cleanup;
-
-            playAttemptedRef.current = false;
-            observedPlayingRef.current = false;
-            statusAtReplaceRef.current = playerStatusRef.current;
-            statusAtPlayRef.current = null;
-            pendingPlayRef.current = { uri, at: Date.now() };
-
-            // Fault 1 & 5 fix: replace first (do not call play synchronously),
-            // then clean up the previous turn's file after replace.
-            player.replace({ uri });
-            logTurnEvent('replace called');
-            if (prevCleanup) {
-              prevCleanup();
+          if (!segmentActiveRef.current) {
+            if (replyBufferedBytesRef.current > 0) {
+              startNextSegmentIfReady(true);
+            } else {
+              returnToListening();
             }
-
-            // Fallback: if isLoaded has not fired within 1.5s, call play() once anyway
-            loadFallbackTimerRef.current = setTimeout(() => {
-              loadFallbackTimerRef.current = null;
-              if (pendingPlayRef.current?.uri === uri) {
-                triggerPendingPlay('fallback');
-              }
-            }, LOAD_FALLBACK_MS);
-
-            armSafetyTimer('speaking');
-          } catch (err) {
-            setStatusNotice(
-              err instanceof Error ? err.message : 'Audio playback failed.'
-            );
-            returnToListening();
           }
         },
         onInterrupted: () => {
@@ -658,13 +749,11 @@ export default function VoiceScreen() {
     permissionStatus,
     clearSafetyTimer,
     clearReplyAudio,
-    clearPlaybackTimers,
     logTurnEvent,
     setStateSynced,
     armSafetyTimer,
+    startNextSegmentIfReady,
     returnToListening,
-    player,
-    triggerPendingPlay,
     stopSession,
     stream,
   ]);

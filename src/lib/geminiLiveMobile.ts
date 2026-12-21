@@ -359,7 +359,7 @@ export class GeminiLiveStreamingClient {
               outputAudioTranscription: {},
               realtimeInputConfig: {
                 automaticActivityDetection: {
-                  silenceDurationMs: 750,
+                  silenceDurationMs: 500,
                   prefixPaddingMs: 100,
                 },
               },
