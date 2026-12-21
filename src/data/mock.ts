@@ -226,24 +226,3 @@ export const MOCK_CHATS: ChatThread[] = [
   },
 ];
 
-export function getPlaceholderReply(userText: string): string {
-  const normalized = userText.toLowerCase();
-  if (normalized.includes('plan')) {
-    return 'Placeholder reply: Here is a quick 3-block plan for your day — morning focus, midday check-in, and afternoon wrap-up.';
-  }
-  if (normalized.includes('note')) {
-    return 'Placeholder reply: Note preview captured. Connect the Overwork backend to persist notes.';
-  }
-  if (normalized.includes('time') || normalized.includes('date')) {
-    const now = new Date();
-    return `Placeholder reply: Your device clock shows ${now.toLocaleTimeString([], {
-      hour: 'numeric',
-      minute: '2-digit',
-    })} on ${now.toLocaleDateString([], {
-      weekday: 'short',
-      month: 'short',
-      day: 'numeric',
-    })}.`;
-  }
-  return 'Placeholder reply: This is a UI preview response. Connect the Overwork backend to enable live AI replies.';
-}

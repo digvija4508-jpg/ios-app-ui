@@ -82,28 +82,28 @@ function TypingIndicator() {
 export default function ChatScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const { colors } = useTheme();
-  const { getChat, sendMessage } = useApp();
+  const { getChat, sendMessage, isTyping } = useApp();
   const router = useRouter();
 
   const chat = id ? getChat(id) : undefined;
   const [draft, setDraft] = useState('');
-  const [showTyping, setShowTyping] = useState(true);
   const listRef = useRef<FlatList<ChatMessage>>(null);
 
-  useEffect(() => {
-    setShowTyping(true);
-    const timer = setTimeout(() => {
-      setShowTyping(false);
-    }, 950);
-    return () => clearTimeout(timer);
-  }, [id]);
-
   const messages = chat?.messages ?? [];
+  const typing = chat ? isTyping(chat.id) : false;
+
+  useEffect(() => {
+    if (messages.length === 0 && !typing) return;
+    const timer = setTimeout(() => {
+      listRef.current?.scrollToEnd({ animated: true });
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [messages.length, typing]);
 
   const handleSend = (textToSend?: string) => {
     const value = (textToSend ?? draft).trim();
     if (!value || !chat) return;
-    sendMessage(chat.id, value);
+    void sendMessage(chat.id, value);
     if (!textToSend) {
       setDraft('');
     }
@@ -215,7 +215,7 @@ export default function ChatScreen() {
                 </Text>
               </View>
             }
-            ListFooterComponent={showTyping ? <TypingIndicator /> : undefined}
+            ListFooterComponent={typing ? <TypingIndicator /> : undefined}
           />
         )}
 

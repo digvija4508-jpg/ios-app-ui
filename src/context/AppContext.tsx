@@ -1,10 +1,13 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import {
-  ChatMessage,
-  ChatThread,
-  MOCK_CHATS,
-  getPlaceholderReply,
-} from '../data/mock';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { ChatMessage, ChatThread, MOCK_CHATS } from '../data/mock';
 import {
   DEFAULT_VOICE_LANGUAGE,
   loadGeminiApiKey,
@@ -12,6 +15,7 @@ import {
   saveGeminiApiKey,
   saveVoiceLanguage,
 } from '../lib/apiKeyStore';
+import { sendTextMessage } from '../lib/geminiText';
 
 interface AppContextValue {
   chats: ChatThread[];
@@ -24,7 +28,8 @@ interface AppContextValue {
   setGeminiApiKey: (key: string) => Promise<void>;
   getChat: (id: string) => ChatThread | undefined;
   createChat: () => string;
-  sendMessage: (chatId: string, text: string) => void;
+  isTyping: (chatId: string) => boolean;
+  sendMessage: (chatId: string, text: string) => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -38,12 +43,18 @@ function formatCurrentTime(): string {
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [chats, setChats] = useState<ChatThread[]>(MOCK_CHATS);
+  const [typingChatIds, setTypingChatIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(true);
   const [voiceLanguage, setVoiceLanguageState] = useState<string>(
     DEFAULT_VOICE_LANGUAGE
   );
   const [geminiApiKey, setGeminiApiKeyState] = useState<string>('');
   const [apiKeyLoaded, setApiKeyLoaded] = useState<boolean>(false);
+
+  const chatsRef = useRef<ChatThread[]>(chats);
+  chatsRef.current = chats;
 
   useEffect(() => {
     let mounted = true;
@@ -82,6 +93,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [chats]
   );
 
+  const isTyping = useCallback(
+    (chatId: string) => typingChatIds.has(chatId),
+    [typingChatIds]
+  );
+
   const createChat = useCallback((): string => {
     const newId = `chat-${Date.now()}`;
     const newThread: ChatThread = {
@@ -95,46 +111,103 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return newId;
   }, []);
 
-  const sendMessage = useCallback((chatId: string, rawText: string) => {
-    const text = rawText.trim();
-    if (!text) return;
+  const appendAssistantMessage = useCallback(
+    (chatId: string, replyText: string) => {
+      const replyTime = formatCurrentTime();
+      const assistantMsg: ChatMessage = {
+        id: `m-${Date.now()}-a`,
+        sender: 'assistant',
+        text: replyText,
+        timestamp: replyTime,
+      };
+      setChats((prev) =>
+        prev.map((chat) => {
+          if (chat.id !== chatId) return chat;
+          return {
+            ...chat,
+            preview: replyText,
+            time: replyTime,
+            messages: [...chat.messages, assistantMsg],
+          };
+        })
+      );
+    },
+    []
+  );
 
-    const timeLabel = formatCurrentTime();
-    const userMsg: ChatMessage = {
-      id: `m-${Date.now()}-u`,
-      sender: 'user',
-      text,
-      timestamp: timeLabel,
-    };
+  const sendMessage = useCallback(
+    async (chatId: string, rawText: string) => {
+      const text = rawText.trim();
+      if (!text) return;
 
-    const replyText = getPlaceholderReply(text);
-    const assistantMsg: ChatMessage = {
-      id: `m-${Date.now()}-a`,
-      sender: 'assistant',
-      text: replyText,
-      timestamp: timeLabel,
-    };
+      const existingHistory =
+        chatsRef.current.find((c) => c.id === chatId)?.messages ?? [];
 
-    setChats((prev) =>
-      prev.map((chat) => {
-        if (chat.id !== chatId) return chat;
-        const isFirstMessage = chat.messages.length === 0;
-        const nextTitle =
-          isFirstMessage && chat.title === 'New chat'
-            ? text.length > 36
-              ? `${text.slice(0, 36)}…`
-              : text
-            : chat.title;
-        return {
-          ...chat,
-          title: nextTitle,
-          preview: replyText,
-          time: timeLabel,
-          messages: [...chat.messages, userMsg, assistantMsg],
-        };
-      })
-    );
-  }, []);
+      const timeLabel = formatCurrentTime();
+      const userMsg: ChatMessage = {
+        id: `m-${Date.now()}-u`,
+        sender: 'user',
+        text,
+        timestamp: timeLabel,
+      };
+
+      setChats((prev) =>
+        prev.map((chat) => {
+          if (chat.id !== chatId) return chat;
+          const isFirstMessage = chat.messages.length === 0;
+          const nextTitle =
+            isFirstMessage && chat.title === 'New chat'
+              ? text.length > 36
+                ? `${text.slice(0, 36)}…`
+                : text
+              : chat.title;
+          return {
+            ...chat,
+            title: nextTitle,
+            preview: text,
+            time: timeLabel,
+            messages: [...chat.messages, userMsg],
+          };
+        })
+      );
+
+      if (!geminiApiKey.trim()) {
+        appendAssistantMessage(
+          chatId,
+          'Add your Gemini API key in Settings to enable AI replies.'
+        );
+        return;
+      }
+
+      setTypingChatIds((prev) => {
+        const next = new Set(prev);
+        next.add(chatId);
+        return next;
+      });
+
+      try {
+        const replyText = await sendTextMessage(
+          geminiApiKey,
+          existingHistory,
+          text
+        );
+        appendAssistantMessage(chatId, replyText);
+      } catch (err) {
+        const errorText =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : 'Could not reach Gemini. Check your API key in Settings and your connection.';
+        appendAssistantMessage(chatId, errorText);
+      } finally {
+        setTypingChatIds((prev) => {
+          const next = new Set(prev);
+          next.delete(chatId);
+          return next;
+        });
+      }
+    },
+    [geminiApiKey, appendAssistantMessage]
+  );
 
   const value = useMemo<AppContextValue>(
     () => ({
@@ -148,6 +221,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setGeminiApiKey,
       getChat,
       createChat,
+      isTyping,
       sendMessage,
     }),
     [
@@ -160,6 +234,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setGeminiApiKey,
       getChat,
       createChat,
+      isTyping,
       sendMessage,
     ]
   );
