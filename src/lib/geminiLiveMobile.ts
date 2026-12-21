@@ -1,4 +1,5 @@
-import { Linking } from 'react-native';
+import { File, Paths } from 'expo-file-system';
+import { Linking, Platform } from 'react-native';
 import {
   DEFAULT_VOICE_LANGUAGE,
   getVoiceLanguageLabel,
@@ -156,10 +157,49 @@ async function executeMobileTool(
 
   if (name === 'take_note') {
     const content = typeof args.content === 'string' ? args.content : '';
+    const savedAt = new Date().toISOString();
+    const entry = { content, savedAt };
+
+    try {
+      if (Platform.OS === 'web') {
+        const raw = window.localStorage.getItem('overwork_saved_notes');
+        let notes: Array<{ content: string; savedAt: string }> = [];
+        if (raw) {
+          try {
+            const parsed: unknown = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              notes = parsed as Array<{ content: string; savedAt: string }>;
+            }
+          } catch {
+            notes = [];
+          }
+        }
+        notes.push(entry);
+        window.localStorage.setItem('overwork_saved_notes', JSON.stringify(notes));
+      } else {
+        const notesFile = new File(Paths.document, 'overwork-notes.json');
+        let notes: Array<{ content: string; savedAt: string }> = [];
+        if (notesFile.exists) {
+          try {
+            const parsed: unknown = JSON.parse(await notesFile.text());
+            if (Array.isArray(parsed)) {
+              notes = parsed as Array<{ content: string; savedAt: string }>;
+            }
+          } catch {
+            notes = [];
+          }
+        }
+        notes.push(entry);
+        await notesFile.write(JSON.stringify(notes));
+      }
+    } catch {
+      // Ignore file errors so the voice turn still completes cleanly
+    }
+
     return {
       status: 'saved',
       content,
-      savedAt: new Date().toISOString(),
+      savedAt,
     };
   }
 

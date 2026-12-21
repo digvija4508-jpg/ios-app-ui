@@ -15,6 +15,7 @@ import {
   saveGeminiApiKey,
   saveVoiceLanguage,
 } from '../lib/apiKeyStore';
+import { loadSavedChats, saveChats } from '../lib/chatStore';
 import { sendTextMessage } from '../lib/geminiText';
 
 interface AppContextValue {
@@ -43,6 +44,7 @@ function formatCurrentTime(): string {
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [chats, setChats] = useState<ChatThread[]>(MOCK_CHATS);
+  const [chatsLoaded, setChatsLoaded] = useState<boolean>(false);
   const [typingChatIds, setTypingChatIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -58,16 +60,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let mounted = true;
-    void Promise.all([loadGeminiApiKey(), loadVoiceLanguage()])
-      .then(([key, lang]) => {
+    void Promise.all([loadGeminiApiKey(), loadVoiceLanguage(), loadSavedChats()])
+      .then(([key, lang, savedChats]) => {
         if (mounted) {
           setGeminiApiKeyState(key);
           setVoiceLanguageState(lang);
+          if (savedChats !== null) {
+            setChats(savedChats);
+          }
+          setChatsLoaded(true);
           setApiKeyLoaded(true);
         }
       })
       .catch(() => {
         if (mounted) {
+          setChatsLoaded(true);
           setApiKeyLoaded(true);
         }
       });
@@ -75,6 +82,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       mounted = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!chatsLoaded) return;
+    void saveChats(chats);
+  }, [chats, chatsLoaded]);
 
   const setGeminiApiKey = useCallback(async (key: string) => {
     const trimmed = key.trim();
