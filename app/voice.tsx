@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
+  AudioStatus,
   AudioStreamBuffer,
   PermissionStatus,
   getRecordingPermissionsAsync,
@@ -35,8 +36,11 @@ const BAR_WEIGHTS = [0.5, 0.74, 0.92, 1.0, 0.92, 0.74, 0.5];
 
 // Fixed loud threshold ONLY for barge-in (interrupting assistant playback)
 const BARGE_IN_RMS = 0.02;
-// Single safety-net timer (30s) so the screen can never stay stuck
+// Safety-net timer (30s) so the screen can never stay stuck
 const SAFETY_TIMEOUT_MS = 30000;
+// Load fallback & playback watchdog timings
+const LOAD_FALLBACK_MS = 1500;
+const PLAYBACK_WATCHDOG_MS = 2000;
 
 export default function VoiceScreen() {
   const { colors } = useTheme();
@@ -59,11 +63,23 @@ export default function VoiceScreen() {
   const replyChunksRef = useRef<Uint8Array[]>([]);
   const replySampleRateRef = useRef<number>(24000);
   const turnCompleteRef = useRef<boolean>(false);
-  const playingStartedRef = useRef<boolean>(false);
   const wavCleanupRef = useRef<(() => void) | null>(null);
 
-  // Single 30s safety-net timer
+  // Load-aware playback & watchdog refs
+  const turnStartAtRef = useRef<number>(0);
+  const pendingPlayRef = useRef<{ uri: string; at: number } | null>(null);
+  const playAttemptedRef = useRef<boolean>(false);
+  const observedPlayingRef = useRef<boolean>(false);
+  const statusAtReplaceRef = useRef<AudioStatus | null>(null);
+  const statusAtPlayRef = useRef<AudioStatus | null>(null);
+  const connectionLostHandledRef = useRef<boolean>(false);
+
+  // Timers: 30s safety net, 1.5s load fallback, 2s playback watchdog
   const safetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const watchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastMeterUpdateRef = useRef<number>(0);
 
   const player = useAudioPlayer(null, {
@@ -71,11 +87,19 @@ export default function VoiceScreen() {
     keepAudioSessionActive: true,
   });
   const playerStatus = useAudioPlayerStatus(player);
+  const playerStatusRef = useRef<AudioStatus>(playerStatus);
+  playerStatusRef.current = playerStatus;
 
   const orbScale = useRef(new Animated.Value(1)).current;
   const bars = useRef(
     Array.from({ length: BAR_COUNT }, () => new Animated.Value(0.2))
   ).current;
+
+  const logTurnEvent = useCallback((event: string) => {
+    const elapsed =
+      turnStartAtRef.current > 0 ? Date.now() - turnStartAtRef.current : 0;
+    console.log(`[Voice +${elapsed}ms] ${event}`);
+  }, []);
 
   const setStateSynced = useCallback((next: VoiceState) => {
     stateRef.current = next;
@@ -88,6 +112,17 @@ export default function VoiceScreen() {
     if (safetyTimerRef.current !== null) {
       clearTimeout(safetyTimerRef.current);
       safetyTimerRef.current = null;
+    }
+  }, []);
+
+  const clearPlaybackTimers = useCallback(() => {
+    if (loadFallbackTimerRef.current !== null) {
+      clearTimeout(loadFallbackTimerRef.current);
+      loadFallbackTimerRef.current = null;
+    }
+    if (watchdogTimerRef.current !== null) {
+      clearTimeout(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
     }
   }, []);
 
@@ -134,9 +169,14 @@ export default function VoiceScreen() {
   );
 
   const clearReplyAudio = useCallback(() => {
+    clearPlaybackTimers();
     replyChunksRef.current = [];
     turnCompleteRef.current = false;
-    playingStartedRef.current = false;
+    pendingPlayRef.current = null;
+    playAttemptedRef.current = false;
+    observedPlayingRef.current = false;
+    statusAtReplaceRef.current = null;
+    statusAtPlayRef.current = null;
     try {
       player.pause();
     } catch {
@@ -146,14 +186,25 @@ export default function VoiceScreen() {
       wavCleanupRef.current();
       wavCleanupRef.current = null;
     }
-  }, [player]);
+  }, [clearPlaybackTimers, player]);
+
+  const stopSessionRef = useRef<(nextState?: VoiceState) => void>(() => {});
 
   const armSafetyTimer = useCallback(
     (mode: 'listening' | 'speaking') => {
       clearSafetyTimer();
       safetyTimerRef.current = setTimeout(() => {
         safetyTimerRef.current = null;
-        if (!mountedRef.current || !clientRef.current.isReady()) return;
+        if (!mountedRef.current) return;
+
+        logTurnEvent(`safety timer fired (${mode})`);
+
+        if (!clientRef.current.isReady()) {
+          logTurnEvent('connection-lost error shown');
+          setStatusNotice('Connection lost. Tap Retry.');
+          stopSessionRef.current('error');
+          return;
+        }
 
         clearReplyAudio();
         resetVisuals();
@@ -163,7 +214,13 @@ export default function VoiceScreen() {
         setStateSynced('listening');
       }, SAFETY_TIMEOUT_MS);
     },
-    [clearReplyAudio, clearSafetyTimer, resetVisuals, setStateSynced]
+    [
+      clearReplyAudio,
+      clearSafetyTimer,
+      logTurnEvent,
+      resetVisuals,
+      setStateSynced,
+    ]
   );
 
   const returnToListening = useCallback(() => {
@@ -173,9 +230,87 @@ export default function VoiceScreen() {
     if (clientRef.current.isReady()) {
       setStateSynced('listening');
     } else {
-      setStateSynced('idle');
+      logTurnEvent('connection-lost error shown');
+      setStatusNotice('Connection lost. Tap Retry.');
+      stopSessionRef.current('error');
     }
-  }, [clearReplyAudio, clearSafetyTimer, resetVisuals, setStateSynced]);
+  }, [
+    clearReplyAudio,
+    clearSafetyTimer,
+    logTurnEvent,
+    resetVisuals,
+    setStateSynced,
+  ]);
+
+  const startPlaybackWatchdog = useCallback(() => {
+    if (watchdogTimerRef.current !== null) {
+      clearTimeout(watchdogTimerRef.current);
+    }
+    watchdogTimerRef.current = setTimeout(() => {
+      watchdogTimerRef.current = null;
+      if (
+        !mountedRef.current ||
+        stateRef.current !== 'speaking' ||
+        observedPlayingRef.current ||
+        player.playing
+      ) {
+        return;
+      }
+
+      // First retry after 2s if playing is still false
+      try {
+        statusAtPlayRef.current = playerStatusRef.current;
+        player.play();
+        logTurnEvent('play called (watchdog retry)');
+      } catch {
+        // Handled by second check below
+      }
+
+      watchdogTimerRef.current = setTimeout(() => {
+        watchdogTimerRef.current = null;
+        if (
+          !mountedRef.current ||
+          stateRef.current !== 'speaking' ||
+          observedPlayingRef.current ||
+          player.playing
+        ) {
+          return;
+        }
+        setStatusNotice('Reply ready as text - tap to try again.');
+        returnToListening();
+      }, PLAYBACK_WATCHDOG_MS);
+    }, PLAYBACK_WATCHDOG_MS);
+  }, [logTurnEvent, player, returnToListening]);
+
+  const triggerPendingPlay = useCallback(
+    (source: 'isLoaded' | 'fallback') => {
+      if (!pendingPlayRef.current || stateRef.current !== 'speaking') return;
+
+      pendingPlayRef.current = null;
+      if (loadFallbackTimerRef.current !== null) {
+        clearTimeout(loadFallbackTimerRef.current);
+        loadFallbackTimerRef.current = null;
+      }
+
+      try {
+        playAttemptedRef.current = true;
+        statusAtPlayRef.current = playerStatusRef.current;
+        player.play();
+        logTurnEvent(
+          source === 'fallback'
+            ? 'play called (1.5s fallback fired)'
+            : 'play called'
+        );
+        startPlaybackWatchdog();
+      } catch (err) {
+        setStatusNotice(
+          err instanceof Error ? err.message : 'Audio playback failed.'
+        );
+        returnToListening();
+      }
+    },
+    [logTurnEvent, player, returnToListening, startPlaybackWatchdog]
+  );
 
   // Subtle breathing pulse while speaking
   useEffect(() => {
@@ -203,9 +338,20 @@ export default function VoiceScreen() {
   // Stream every mic buffer straight to Gemini Live; handle fixed-threshold barge-in while speaking
   const handleMicBuffer = useCallback(
     (buffer: AudioStreamBuffer) => {
-      if (!clientRef.current.isReady()) return;
       const current = stateRef.current;
       if (current !== 'listening' && current !== 'speaking') return;
+
+      if (!clientRef.current.isReady()) {
+        if (!connectionLostHandledRef.current) {
+          connectionLostHandledRef.current = true;
+          logTurnEvent('connection-lost error shown');
+          if (mountedRef.current) {
+            setStatusNotice('Connection lost. Tap Retry.');
+          }
+          stopSessionRef.current('error');
+        }
+        return;
+      }
 
       const { pcmBytes, rms } = normalizeInt16PcmTo16kMono(
         buffer.data,
@@ -222,6 +368,7 @@ export default function VoiceScreen() {
           setReplyTranscript(null);
           setUserTranscript(null);
           setStatusNotice(null);
+          turnStartAtRef.current = Date.now();
           setStateSynced('listening');
           clientRef.current.sendPcmChunk(pcmBytes);
           armSafetyTimer('listening');
@@ -235,6 +382,7 @@ export default function VoiceScreen() {
 
       // Arm 30s safety net only once speech is heard (so quiet silence stays peacefully on Listening)
       if (rms > BARGE_IN_RMS && safetyTimerRef.current === null) {
+        turnStartAtRef.current = Date.now();
         setStatusNotice(null);
         armSafetyTimer('listening');
       }
@@ -244,6 +392,7 @@ export default function VoiceScreen() {
       armSafetyTimer,
       clearReplyAudio,
       clearSafetyTimer,
+      logTurnEvent,
       setStateSynced,
     ]
   );
@@ -271,6 +420,8 @@ export default function VoiceScreen() {
     [clearReplyAudio, clearSafetyTimer, resetVisuals, setStateSynced, stream]
   );
 
+  stopSessionRef.current = stopSession;
+
   useEffect(() => {
     mountedRef.current = true;
     void getRecordingPermissionsAsync().then((res) => {
@@ -291,7 +442,7 @@ export default function VoiceScreen() {
     };
   }, [clearReplyAudio, clearSafetyTimer, stream]);
 
-  // Monitor the single reply player finishing -> always return to listening
+  // Monitor load readiness, playing observation, and finish detection on the single reply player
   useEffect(() => {
     if (voiceState !== 'speaking') return;
 
@@ -301,29 +452,59 @@ export default function VoiceScreen() {
       return;
     }
 
-    if (playerStatus.playing && !playerStatus.didJustFinish) {
-      playingStartedRef.current = true;
+    // Ignore stale status object carried over from before player.replace()
+    if (
+      statusAtReplaceRef.current !== null &&
+      playerStatus === statusAtReplaceRef.current
+    ) {
+      return;
     }
 
+    // Fault 1 fix: start playback once the replaced source finishes loading
+    if (pendingPlayRef.current && playerStatus.isLoaded) {
+      logTurnEvent('isLoaded became true');
+      triggerPendingPlay('isLoaded');
+      return;
+    }
+
+    if (playAttemptedRef.current && playerStatus.playing && !observedPlayingRef.current) {
+      observedPlayingRef.current = true;
+      logTurnEvent('playing observed');
+      if (watchdogTimerRef.current !== null) {
+        clearTimeout(watchdogTimerRef.current);
+        watchdogTimerRef.current = null;
+      }
+    }
+
+    // Fault 3 fix: finish detection does not require observing playing=true,
+    // plus position-based backup (within 50ms of duration)
     if (
       turnCompleteRef.current &&
-      playingStartedRef.current &&
-      playerStatus.didJustFinish
+      playAttemptedRef.current &&
+      playerStatus !== statusAtPlayRef.current
     ) {
-      returnToListening();
+      const reachedEndByPosition =
+        playerStatus.duration > 0 &&
+        playerStatus.currentTime >= playerStatus.duration - 0.05;
+
+      if (playerStatus.didJustFinish || reachedEndByPosition) {
+        logTurnEvent('didJustFinish observed');
+        returnToListening();
+      }
     }
   }, [
     voiceState,
-    playerStatus.playing,
-    playerStatus.didJustFinish,
-    playerStatus.error,
+    playerStatus,
+    logTurnEvent,
     returnToListening,
+    triggerPendingPlay,
   ]);
 
   const startSession = useCallback(async () => {
     setStatusNotice(null);
     setUserTranscript(null);
     setReplyTranscript(null);
+    connectionLostHandledRef.current = false;
 
     if (!geminiApiKey.trim()) {
       setStatusNotice('Add your Gemini API key in Settings to enable live voice');
@@ -358,9 +539,14 @@ export default function VoiceScreen() {
           if (!mountedRef.current) return;
           replySampleRateRef.current = sampleRate;
           if (stateRef.current !== 'speaking') {
+            if (turnStartAtRef.current === 0) {
+              turnStartAtRef.current = Date.now();
+            }
             replyChunksRef.current = [];
             turnCompleteRef.current = false;
-            playingStartedRef.current = false;
+            pendingPlayRef.current = null;
+            playAttemptedRef.current = false;
+            observedPlayingRef.current = false;
             setStatusNotice(null);
             setUserTranscript(null);
             setReplyTranscript(null);
@@ -383,6 +569,8 @@ export default function VoiceScreen() {
         },
         onTurnComplete: () => {
           if (!mountedRef.current) return;
+          logTurnEvent('turnComplete received');
+
           const chunks = replyChunksRef.current;
           replyChunksRef.current = [];
           turnCompleteRef.current = true;
@@ -393,18 +581,36 @@ export default function VoiceScreen() {
           }
 
           try {
-            if (wavCleanupRef.current) {
-              wavCleanupRef.current();
-              wavCleanupRef.current = null;
-            }
+            clearPlaybackTimers();
+            const prevCleanup = wavCleanupRef.current;
             const { uri, cleanup } = writeTurnWavFile(
               chunks,
               replySampleRateRef.current
             );
             wavCleanupRef.current = cleanup;
-            playingStartedRef.current = false;
+
+            playAttemptedRef.current = false;
+            observedPlayingRef.current = false;
+            statusAtReplaceRef.current = playerStatusRef.current;
+            statusAtPlayRef.current = null;
+            pendingPlayRef.current = { uri, at: Date.now() };
+
+            // Fault 1 & 5 fix: replace first (do not call play synchronously),
+            // then clean up the previous turn's file after replace.
             player.replace({ uri });
-            player.play();
+            logTurnEvent('replace called');
+            if (prevCleanup) {
+              prevCleanup();
+            }
+
+            // Fallback: if isLoaded has not fired within 1.5s, call play() once anyway
+            loadFallbackTimerRef.current = setTimeout(() => {
+              loadFallbackTimerRef.current = null;
+              if (pendingPlayRef.current?.uri === uri) {
+                triggerPendingPlay('fallback');
+              }
+            }, LOAD_FALLBACK_MS);
+
             armSafetyTimer('speaking');
           } catch (err) {
             setStatusNotice(
@@ -420,13 +626,15 @@ export default function VoiceScreen() {
         },
         onError: (msg) => {
           if (mountedRef.current) {
+            logTurnEvent('connection-lost error shown');
             setStatusNotice(msg);
           }
           stopSession('error');
         },
         onClose: () => {
           if (stateRef.current !== 'idle' && stateRef.current !== 'error') {
-            setStatusNotice('Connection closed. Tap Retry to reconnect.');
+            logTurnEvent('connection-lost error shown');
+            setStatusNotice('Connection lost. Tap Retry.');
             stopSession('error');
           }
         },
@@ -450,10 +658,13 @@ export default function VoiceScreen() {
     permissionStatus,
     clearSafetyTimer,
     clearReplyAudio,
+    clearPlaybackTimers,
+    logTurnEvent,
     setStateSynced,
     armSafetyTimer,
     returnToListening,
     player,
+    triggerPendingPlay,
     stopSession,
     stream,
   ]);
@@ -504,6 +715,10 @@ export default function VoiceScreen() {
     voiceState === 'speaking' || replyTranscript
       ? replyTranscript?.trim() || null
       : userTranscript?.trim() || null;
+
+  const showTranscriptWithNotice =
+    Boolean(liveTranscript) &&
+    statusNotice === 'Reply ready as text - tap to try again.';
 
   const orbDisabled =
     isPermissionDenied ||
@@ -700,7 +915,7 @@ export default function VoiceScreen() {
         )}
 
         {liveTranscript &&
-          !statusNotice &&
+          (!statusNotice || showTranscriptWithNotice) &&
           !isPermissionDenied &&
           !isMissingApiKey && (
             <Text
