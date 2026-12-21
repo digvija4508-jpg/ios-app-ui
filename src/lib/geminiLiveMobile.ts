@@ -90,6 +90,7 @@ export interface GeminiLiveStreamCallbacks {
   onUserTranscript: (text: string) => void;
   onModelTranscript: (text: string) => void;
   onTurnComplete: () => void;
+  onInterrupted: () => void;
   onError: (message: string) => void;
   onClose: () => void;
 }
@@ -242,7 +243,6 @@ export class GeminiLiveStreamingClient {
     languageCode: string,
     callbacks: GeminiLiveStreamCallbacks
   ): Promise<void> {
-    const connectStartMs = Date.now();
     const trimmedKey = apiKey.trim();
     const selectedLang = languageCode.trim() || DEFAULT_VOICE_LANGUAGE;
     const explicitLangCode =
@@ -258,9 +258,6 @@ export class GeminiLiveStreamingClient {
 
     try {
       await this.openWithOptions(trimmedKey, LIVE_MODEL, explicitLangCode);
-      console.log(
-        `[VoiceTiming] Connected model=${LIVE_MODEL} in ${Date.now() - connectStartMs}ms (persistent session)`
-      );
     } catch (primaryErr) {
       if (this.intentionallyClosed) return;
       const msg =
@@ -272,9 +269,6 @@ export class GeminiLiveStreamingClient {
           msg.includes('1007'))
       ) {
         await this.openWithOptions(trimmedKey, LIVE_MODEL, '');
-        console.log(
-          `[VoiceTiming] Connected model=${LIVE_MODEL} (without languageCode) in ${Date.now() - connectStartMs}ms`
-        );
       } else if (
         msg.includes('not found') ||
         msg.includes('1008') ||
@@ -285,9 +279,6 @@ export class GeminiLiveStreamingClient {
           trimmedKey,
           FALLBACK_LIVE_MODEL,
           explicitLangCode
-        );
-        console.log(
-          `[VoiceTiming] Connected fallback model=${FALLBACK_LIVE_MODEL} in ${Date.now() - connectStartMs}ms`
         );
       } else {
         throw primaryErr;
@@ -347,9 +338,7 @@ export class GeminiLiveStreamingClient {
           speechConfig.languageCode = explicitLangCode;
         }
 
-        // Manual client-controlled VAD (automaticActivityDetection.disabled: true):
-        // Prevents mid-sentence cutoffs, noise triggers, and reply restarts.
-        // Client sends activityStart after >=500ms real speech and activityEnd after 1.15s silence.
+        // Server-side turn-taking: Gemini Live detects speech onset and end of speech automatically.
         ws.send(
           JSON.stringify({
             setup: {
@@ -370,7 +359,8 @@ export class GeminiLiveStreamingClient {
               outputAudioTranscription: {},
               realtimeInputConfig: {
                 automaticActivityDetection: {
-                  disabled: true,
+                  silenceDurationMs: 750,
+                  prefixPaddingMs: 100,
                 },
               },
             },
@@ -432,6 +422,7 @@ export class GeminiLiveStreamingClient {
 
         const serverContent = msg.serverContent as
           | {
+              interrupted?: boolean;
               turnComplete?: boolean;
               inputTranscription?: { text?: string };
               outputTranscription?: { text?: string };
@@ -445,6 +436,10 @@ export class GeminiLiveStreamingClient {
           | undefined;
 
         if (serverContent) {
+          if (serverContent.interrupted) {
+            this.callbacks?.onInterrupted();
+          }
+
           const parts = serverContent.modelTurn?.parts ?? [];
           for (const part of parts) {
             if (part.inlineData?.data) {
@@ -561,21 +556,6 @@ export class GeminiLiveStreamingClient {
     }
   }
 
-  sendActivityStart(): void {
-    if (!this.isReady()) return;
-    try {
-      this.ws!.send(
-        JSON.stringify({
-          realtimeInput: {
-            activityStart: {},
-          },
-        })
-      );
-    } catch {
-      // Ignore send errors while socket is closing
-    }
-  }
-
   sendPcmChunk(pcm16kBytes: Uint8Array): void {
     if (!this.isReady() || pcm16kBytes.length === 0) return;
     try {
@@ -586,21 +566,6 @@ export class GeminiLiveStreamingClient {
               mimeType: 'audio/pcm;rate=16000',
               data: uint8ArrayToBase64(pcm16kBytes),
             },
-          },
-        })
-      );
-    } catch {
-      // Ignore send errors while socket is closing
-    }
-  }
-
-  sendActivityEnd(): void {
-    if (!this.isReady()) return;
-    try {
-      this.ws!.send(
-        JSON.stringify({
-          realtimeInput: {
-            activityEnd: {},
           },
         })
       );
