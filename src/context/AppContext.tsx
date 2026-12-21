@@ -16,7 +16,7 @@ import {
   saveVoiceLanguage,
 } from '../lib/apiKeyStore';
 import { loadSavedChats, saveChats } from '../lib/chatStore';
-import { sendTextMessage } from '../lib/geminiText';
+import { sendTextMessage, warmUpTextModel } from '../lib/geminiText';
 
 interface AppContextValue {
   chats: ChatThread[];
@@ -87,6 +87,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!chatsLoaded) return;
     void saveChats(chats);
   }, [chats, chatsLoaded]);
+
+  useEffect(() => {
+    if (!geminiApiKey.trim()) return;
+    void warmUpTextModel(geminiApiKey);
+  }, [geminiApiKey]);
 
   const setGeminiApiKey = useCallback(async (key: string) => {
     const trimmed = key.trim();
@@ -197,19 +202,105 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return next;
       });
 
+      const assistantMsgId = `m-${Date.now()}-a`;
+      let hasStreamedChunk = false;
+      let latestPartialText = '';
+
       try {
-        const replyText = await sendTextMessage(
+        const finalReply = await sendTextMessage(
           geminiApiKey,
           existingHistory,
-          text
+          text,
+          (partialText) => {
+            latestPartialText = partialText;
+            const chunkTime = formatCurrentTime();
+
+            if (!hasStreamedChunk) {
+              hasStreamedChunk = true;
+              setTypingChatIds((prev) => {
+                if (!prev.has(chatId)) return prev;
+                const next = new Set(prev);
+                next.delete(chatId);
+                return next;
+              });
+
+              const firstMsg: ChatMessage = {
+                id: assistantMsgId,
+                sender: 'assistant',
+                text: partialText,
+                timestamp: chunkTime,
+              };
+              setChats((prev) =>
+                prev.map((chat) => {
+                  if (chat.id !== chatId) return chat;
+                  return {
+                    ...chat,
+                    messages: [...chat.messages, firstMsg],
+                  };
+                })
+              );
+              return;
+            }
+
+            setChats((prev) =>
+              prev.map((chat) => {
+                if (chat.id !== chatId) return chat;
+                return {
+                  ...chat,
+                  messages: chat.messages.map((msg) =>
+                    msg.id === assistantMsgId
+                      ? { ...msg, text: partialText }
+                      : msg
+                  ),
+                };
+              })
+            );
+          }
         );
-        appendAssistantMessage(chatId, replyText);
+
+        const finalTime = formatCurrentTime();
+        if (hasStreamedChunk) {
+          setChats((prev) =>
+            prev.map((chat) => {
+              if (chat.id !== chatId) return chat;
+              return {
+                ...chat,
+                preview: finalReply,
+                time: finalTime,
+                messages: chat.messages.map((msg) =>
+                  msg.id === assistantMsgId
+                    ? { ...msg, text: finalReply, timestamp: finalTime }
+                    : msg
+                ),
+              };
+            })
+          );
+        } else {
+          appendAssistantMessage(chatId, finalReply);
+        }
       } catch (err) {
-        const errorText =
-          err instanceof Error && err.message.trim()
-            ? err.message
-            : 'Could not reach Gemini. Check your API key in Settings and your connection.';
-        appendAssistantMessage(chatId, errorText);
+        if (hasStreamedChunk) {
+          const partialTime = formatCurrentTime();
+          const finalPartial = latestPartialText.trim();
+          if (finalPartial) {
+            setChats((prev) =>
+              prev.map((chat) => {
+                if (chat.id !== chatId) return chat;
+                return {
+                  ...chat,
+                  preview: finalPartial,
+                  time: partialTime,
+                };
+              })
+            );
+          }
+        } else {
+          const errorText =
+            err instanceof Error && err.message.trim()
+              ? err.message
+              : 'Could not reach Gemini. Check your API key in Settings and your connection.';
+          appendAssistantMessage(chatId, errorText);
+        }
       } finally {
         setTypingChatIds((prev) => {
           const next = new Set(prev);
