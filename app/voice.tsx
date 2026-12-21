@@ -55,6 +55,7 @@ export default function VoiceScreen() {
   );
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
   const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [lastEvent, setLastEvent] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [userTranscript, setUserTranscript] = useState<string | null>(null);
   const [replyTranscript, setReplyTranscript] = useState<string | null>(null);
@@ -113,6 +114,9 @@ export default function VoiceScreen() {
     const elapsed =
       turnStartAtRef.current > 0 ? Date.now() - turnStartAtRef.current : 0;
     console.log(`[Voice +${elapsed}ms] ${event}`);
+    if (mountedRef.current) {
+      setLastEvent(event);
+    }
   }, []);
 
   const setStateSynced = useCallback((next: VoiceState) => {
@@ -276,27 +280,7 @@ export default function VoiceScreen() {
     if (watchdogTimerRef.current !== null) {
       clearTimeout(watchdogTimerRef.current);
     }
-    watchdogTimerRef.current = setTimeout(() => {
-      watchdogTimerRef.current = null;
-      if (
-        !mountedRef.current ||
-        stateRef.current !== 'speaking' ||
-        !segmentActiveRef.current ||
-        observedPlayingRef.current ||
-        player.playing
-      ) {
-        return;
-      }
-
-      // First retry after 2s if playing is still false
-      try {
-        statusAtPlayRef.current = playerStatusRef.current;
-        player.play();
-        logTurnEvent('play called (watchdog retry)');
-      } catch {
-        // Handled by second check below
-      }
-
+    const scheduleRetry = () => {
       watchdogTimerRef.current = setTimeout(() => {
         watchdogTimerRef.current = null;
         if (
@@ -308,11 +292,22 @@ export default function VoiceScreen() {
         ) {
           return;
         }
-        setStatusNotice('Reply ready as text - tap to try again.');
-        returnToListening();
+
+        // Retry play every 2s while the turn is alive; never discard buffered audio
+        // (only the 30s safety timer is allowed to end a stuck turn).
+        try {
+          statusAtPlayRef.current = playerStatusRef.current;
+          player.play();
+          logTurnEvent('play called (watchdog retry)');
+        } catch {
+          // Keep retrying until playing starts or 30s safety timer fires
+        }
+
+        scheduleRetry();
       }, PLAYBACK_WATCHDOG_MS);
-    }, PLAYBACK_WATCHDOG_MS);
-  }, [logTurnEvent, player, returnToListening]);
+    };
+    scheduleRetry();
+  }, [logTurnEvent, player]);
 
   const triggerPendingPlay = useCallback(
     (source: 'isLoaded' | 'fallback') => {
@@ -396,7 +391,11 @@ export default function VoiceScreen() {
         nextSegmentRef.current = null;
       } else {
         if (replyBufferedBytesRef.current === 0) {
-          if (turnCompleteRef.current) {
+          if (
+            turnCompleteRef.current &&
+            nextSegmentRef.current === null &&
+            !segmentActiveRef.current
+          ) {
             returnToListening();
           }
           return;
@@ -582,6 +581,7 @@ export default function VoiceScreen() {
       clearReplyAudio();
       resetVisuals();
       setMutedSynced(false);
+      setLastEvent(null);
       setStateSynced(nextState);
     },
     [
@@ -655,8 +655,9 @@ export default function VoiceScreen() {
       prewriteNextSegmentIfReady();
     }
 
-    // Segment finish detection: advance chain to next buffered segment, or return to listening
-    // only after turnComplete received AND no segments buffered AND current segment finished.
+    // Segment finish detection: didJustFinish, position check, or backup signal
+    // (playing was observed earlier and player.playing is now false).
+    // Return to Listening only when turnComplete is true AND no audio is buffered/pre-written/active.
     if (
       segmentActiveRef.current &&
       playAttemptedRef.current &&
@@ -665,8 +666,14 @@ export default function VoiceScreen() {
       const reachedEndByPosition =
         playerStatus.duration > 0 &&
         playerStatus.currentTime >= playerStatus.duration - 0.05;
+      const stoppedAfterPlaying =
+        observedPlayingRef.current && !playerStatus.playing && !player.playing;
 
-      if (playerStatus.didJustFinish || reachedEndByPosition) {
+      if (
+        playerStatus.didJustFinish ||
+        reachedEndByPosition ||
+        stoppedAfterPlaying
+      ) {
         logTurnEvent('didJustFinish observed');
         clearPlaybackTimers(true);
         segmentActiveRef.current = false;
@@ -675,17 +682,20 @@ export default function VoiceScreen() {
         pendingPlayRef.current = null;
 
         if (
-          nextSegmentRef.current !== null ||
-          replyBufferedBytesRef.current > 0
+          turnCompleteRef.current &&
+          replyBufferedBytesRef.current === 0 &&
+          nextSegmentRef.current === null &&
+          !segmentActiveRef.current
         ) {
-          startNextSegmentIfReady(turnCompleteRef.current);
-        } else if (turnCompleteRef.current) {
           returnToListening();
+        } else {
+          startNextSegmentIfReady(turnCompleteRef.current);
         }
       }
     }
   }, [
     voiceState,
+    player,
     playerStatus,
     clearPlaybackTimers,
     logTurnEvent,
@@ -699,6 +709,7 @@ export default function VoiceScreen() {
     setStatusNotice(null);
     setUserTranscript(null);
     setReplyTranscript(null);
+    setLastEvent(null);
     setMutedSynced(false);
     connectionLostHandledRef.current = false;
 
@@ -748,8 +759,6 @@ export default function VoiceScreen() {
             );
 
             clearPlaybackTimers();
-            replyChunksRef.current = [];
-            replyBufferedBytesRef.current = 0;
             turnCompleteRef.current = false;
             segmentActiveRef.current = false;
             hasPlayedFirstSegmentRef.current = false;
@@ -789,12 +798,13 @@ export default function VoiceScreen() {
 
           if (!segmentActiveRef.current) {
             if (
-              nextSegmentRef.current !== null ||
-              replyBufferedBytesRef.current > 0
+              turnCompleteRef.current &&
+              replyBufferedBytesRef.current === 0 &&
+              nextSegmentRef.current === null
             ) {
-              startNextSegmentIfReady(true);
-            } else {
               returnToListening();
+            } else {
+              startNextSegmentIfReady(true);
             }
           }
         },
@@ -910,10 +920,6 @@ export default function VoiceScreen() {
       ? replyTranscript?.trim() || null
       : userTranscript?.trim() || null;
 
-  const showTranscriptWithNotice =
-    Boolean(liveTranscript) &&
-    statusNotice === 'Reply ready as text - tap to try again.';
-
   const orbDisabled =
     isPermissionDenied ||
     isMissingApiKey ||
@@ -1014,6 +1020,16 @@ export default function VoiceScreen() {
         <Text style={[styles.stateText, { color: colors.text }]}>
           {getStateLabel()}
         </Text>
+
+        {(voiceState === 'listening' || voiceState === 'speaking') &&
+          lastEvent && (
+            <Text
+              numberOfLines={1}
+              style={[styles.lastEventText, { color: colors.textTertiary }]}
+            >
+              {`last: ${lastEvent}`}
+            </Text>
+          )}
 
         {(voiceState === 'listening' || voiceState === 'speaking') && (
           <Pressable
@@ -1132,7 +1148,7 @@ export default function VoiceScreen() {
         )}
 
         {liveTranscript &&
-          (!statusNotice || showTranscriptWithNotice) &&
+          !statusNotice &&
           !isPermissionDenied &&
           !isMissingApiKey && (
             <Text
@@ -1232,6 +1248,10 @@ const styles = StyleSheet.create({
   stateText: {
     fontSize: 24,
     fontWeight: '600',
+  },
+  lastEventText: {
+    fontSize: 12,
+    textAlign: 'center',
   },
   muteButton: {
     width: 56,
