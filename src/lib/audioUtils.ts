@@ -1,3 +1,4 @@
+import { createAudioPlayer, type AudioPlayer, type AudioStatus } from 'expo-audio';
 import { File, Paths } from 'expo-file-system';
 import { Platform } from 'react-native';
 
@@ -5,20 +6,22 @@ const BASE64_CHARS =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
-  let output = '';
   const len = bytes.length;
+  const parts: string[] = [];
   for (let i = 0; i < len; i += 3) {
     const b1 = bytes[i];
     const b2 = i + 1 < len ? bytes[i + 1] : 0;
     const b3 = i + 2 < len ? bytes[i + 2] : 0;
 
     const triplet = (b1 << 16) | (b2 << 8) | b3;
-    output += BASE64_CHARS[(triplet >> 18) & 0x3f];
-    output += BASE64_CHARS[(triplet >> 12) & 0x3f];
-    output += i + 1 < len ? BASE64_CHARS[(triplet >> 6) & 0x3f] : '=';
-    output += i + 2 < len ? BASE64_CHARS[triplet & 0x3f] : '=';
+    parts.push(
+      BASE64_CHARS[(triplet >> 18) & 0x3f],
+      BASE64_CHARS[(triplet >> 12) & 0x3f],
+      i + 1 < len ? BASE64_CHARS[(triplet >> 6) & 0x3f] : '=',
+      i + 2 < len ? BASE64_CHARS[triplet & 0x3f] : '='
+    );
   }
-  return output;
+  return parts.join('');
 }
 
 export function base64ToUint8Array(base64: string): Uint8Array {
@@ -170,6 +173,41 @@ export function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
   return out;
 }
 
+/**
+ * Applies a short linear fade-in / fade-out (default 3ms) to 16-bit LE mono PCM
+ * so segment handoffs never click or pop.
+ */
+export function applySoftEdgesInt16(
+  pcmBytes: Uint8Array,
+  sampleRate: number,
+  fadeMs = 3
+): Uint8Array {
+  const sampleCount = Math.floor(pcmBytes.length / 2);
+  const fadeSamples = Math.min(
+    Math.floor(sampleCount / 4),
+    Math.max(8, Math.round((sampleRate * fadeMs) / 1000))
+  );
+  if (fadeSamples <= 0 || sampleCount < 16) {
+    return pcmBytes;
+  }
+
+  const out = new Uint8Array(pcmBytes);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+
+  for (let i = 0; i < fadeSamples; i++) {
+    const gain = i / fadeSamples;
+    const startOffset = i * 2;
+    const sStart = view.getInt16(startOffset, true);
+    view.setInt16(startOffset, Math.round(sStart * gain), true);
+
+    const endOffset = (sampleCount - 1 - i) * 2;
+    const sEnd = view.getInt16(endOffset, true);
+    view.setInt16(endOffset, Math.round(sEnd * gain), true);
+  }
+
+  return out;
+}
+
 export function wrapPcmInWavBytes(
   pcmChunks: Uint8Array[],
   sampleRate = 24000,
@@ -244,6 +282,36 @@ export function writeWavSegmentSync(wavBytes: Uint8Array): {
   };
 }
 
+export async function writeWavSegmentAsync(wavBytes: Uint8Array): Promise<{
+  uri: string;
+  cleanup: () => void;
+}> {
+  if (Platform.OS === 'web') {
+    return {
+      uri: `data:audio/wav;base64,${uint8ArrayToBase64(wavBytes)}`,
+      cleanup: () => {},
+    };
+  }
+  segmentCounter += 1;
+  const outFile = new File(
+    Paths.cache,
+    `overwork-stream-${Date.now()}-${segmentCounter}.wav`
+  );
+  await outFile.write(wavBytes);
+  return {
+    uri: outFile.uri,
+    cleanup: () => {
+      try {
+        if (outFile.exists) {
+          outFile.delete();
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+    },
+  };
+}
+
 export function parseSampleRateFromMimeType(mimeType?: string): number {
   if (!mimeType) return 24000;
   const match = /rate=(\d+)/i.exec(mimeType);
@@ -254,4 +322,402 @@ export function parseSampleRateFromMimeType(mimeType?: string): number {
     }
   }
   return 24000;
+}
+
+export interface DoubleBufferedPlaybackCallbacks {
+  onFirstAudioStart: () => void;
+  onSegmentHandoff?: (gapMs: number, segmentIndex: number, durationMs: number) => void;
+  onAllFinished: () => void;
+  onError: (message: string) => void;
+}
+
+interface LoadedSlot {
+  slot: 0 | 1;
+  durationMs: number;
+  cleanup: () => void;
+}
+
+/**
+ * Double-buffered streaming PCM player using two persistent expo-audio AudioPlayers.
+ * - Keeps both players alive across turns (zero per-segment player creation)
+ * - Plays first ~0.32s immediately for fast reply start
+ * - Pre-loads the next coalesced segment into the standby player while the active player runs
+ * - Hands off ~40ms early with 3ms soft edges so the ear hears one continuous smooth voice
+ */
+export class DoubleBufferedPcmPlayer {
+  private players: [AudioPlayer, AudioPlayer];
+  private subscriptions: Array<{ remove: () => void }> = [];
+  private callbacks: DoubleBufferedPlaybackCallbacks;
+
+  private pendingChunks: Uint8Array[] = [];
+  private pendingBytes = 0;
+  private sampleRate = 24000;
+  private turnComplete = false;
+  private generation = 0;
+
+  private activeSlot: LoadedSlot | null = null;
+  private standbySlot: LoadedSlot | null = null;
+  private loadingStandby = false;
+  private waitingForStandby = false;
+  private handoffTimer: ReturnType<typeof setTimeout> | null = null;
+  private finishGuardTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingCleanups: Array<() => void> = [];
+
+  private segmentsStarted = 0;
+  private activeExpectedEndMs = 0;
+  private destroyed = false;
+
+  constructor(callbacks: DoubleBufferedPlaybackCallbacks) {
+    this.callbacks = callbacks;
+    this.players = [
+      createAudioPlayer(null, {
+        updateInterval: 25,
+        keepAudioSessionActive: true,
+      }),
+      createAudioPlayer(null, {
+        updateInterval: 25,
+        keepAudioSessionActive: true,
+      }),
+    ];
+
+    ([0, 1] as const).forEach((slotIdx) => {
+      const sub = this.players[slotIdx].addListener(
+        'playbackStatusUpdate',
+        (status: AudioStatus) => {
+          this.handleStatusUpdate(slotIdx, status);
+        }
+      );
+      this.subscriptions.push(sub);
+    });
+  }
+
+  private clearHandoffTimer(): void {
+    if (this.handoffTimer !== null) {
+      clearTimeout(this.handoffTimer);
+      this.handoffTimer = null;
+    }
+    if (this.finishGuardTimer !== null) {
+      clearTimeout(this.finishGuardTimer);
+      this.finishGuardTimer = null;
+    }
+  }
+
+  private completeTurnPlayback(): void {
+    this.clearHandoffTimer();
+    this.waitingForStandby = false;
+    const finished = this.activeSlot;
+    this.activeSlot = null;
+    if (finished) {
+      this.scheduleCleanup(finished.cleanup, 80);
+    }
+    this.callbacks.onAllFinished();
+  }
+
+  private scheduleCleanup(fn: () => void, delayMs = 150): void {
+    this.pendingCleanups.push(fn);
+    setTimeout(() => {
+      const idx = this.pendingCleanups.indexOf(fn);
+      if (idx !== -1) {
+        this.pendingCleanups.splice(idx, 1);
+      }
+      fn();
+    }, delayMs);
+  }
+
+  reset(): void {
+    this.generation += 1;
+    this.clearHandoffTimer();
+    this.pendingChunks = [];
+    this.pendingBytes = 0;
+    this.turnComplete = false;
+    this.loadingStandby = false;
+    this.waitingForStandby = false;
+    this.segmentsStarted = 0;
+    this.activeExpectedEndMs = 0;
+
+    for (const player of this.players) {
+      try {
+        player.pause();
+      } catch {
+        // Ignore pause errors
+      }
+    }
+
+    if (this.activeSlot) {
+      this.activeSlot.cleanup();
+      this.activeSlot = null;
+    }
+    if (this.standbySlot) {
+      this.standbySlot.cleanup();
+      this.standbySlot = null;
+    }
+    const leftovers = this.pendingCleanups;
+    this.pendingCleanups = [];
+    for (const fn of leftovers) {
+      fn();
+    }
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.reset();
+    for (const sub of this.subscriptions) {
+      sub.remove();
+    }
+    this.subscriptions = [];
+    for (const player of this.players) {
+      try {
+        player.remove();
+      } catch {
+        // Ignore remove errors
+      }
+    }
+  }
+
+  pushPcm(pcmBytes: Uint8Array, sampleRate: number): void {
+    if (this.destroyed || pcmBytes.length === 0) return;
+    if (sampleRate > 0) {
+      this.sampleRate = sampleRate;
+    }
+    this.pendingChunks.push(pcmBytes);
+    this.pendingBytes += pcmBytes.length;
+    this.tryAdvance();
+  }
+
+  markTurnComplete(): void {
+    if (this.destroyed) return;
+    this.turnComplete = true;
+    this.tryAdvance();
+    if (
+      (this.activeSlot === null || this.waitingForStandby) &&
+      this.standbySlot === null &&
+      !this.loadingStandby &&
+      this.pendingBytes === 0
+    ) {
+      this.completeTurnPlayback();
+    }
+  }
+
+  private tryAdvance(): void {
+    if (this.destroyed) return;
+
+    // 1. Fast first-audio start (~0.32s of PCM @ server sample rate)
+    if (this.activeSlot === null && this.segmentsStarted === 0) {
+      const firstThreshold = Math.round(this.sampleRate * 2 * 0.32);
+      if (
+        this.pendingBytes < firstThreshold &&
+        !(this.turnComplete && this.pendingBytes > 0)
+      ) {
+        return;
+      }
+
+      const raw = concatUint8Arrays(this.pendingChunks);
+      this.pendingChunks = [];
+      this.pendingBytes = 0;
+
+      const smoothed = applySoftEdgesInt16(raw, this.sampleRate, 3);
+      const wavBytes = wrapPcmInWavBytes([smoothed], this.sampleRate);
+      const durationMs = Math.max(
+        50,
+        Math.round((smoothed.length / (this.sampleRate * 2)) * 1000)
+      );
+
+      try {
+        const { uri, cleanup } = writeWavSegmentSync(wavBytes);
+        this.players[0].replace({ uri });
+        this.players[0].play();
+        this.activeSlot = { slot: 0, durationMs, cleanup };
+        this.segmentsStarted = 1;
+        this.activeExpectedEndMs = Date.now() + durationMs;
+        this.callbacks.onFirstAudioStart();
+        this.scheduleEarlyHandoff(durationMs);
+      } catch (err) {
+        this.callbacks.onError(
+          err instanceof Error ? err.message : 'Audio playback failed.'
+        );
+        return;
+      }
+    }
+
+    // 2. Pre-load next coalesced segment into the standby player while active player plays
+    if (
+      this.activeSlot !== null &&
+      this.standbySlot === null &&
+      !this.loadingStandby
+    ) {
+      const nextThreshold = Math.round(this.sampleRate * 2 * 0.36);
+      if (
+        this.pendingBytes < nextThreshold &&
+        !(this.turnComplete && this.pendingBytes > 0)
+      ) {
+        return;
+      }
+
+      const raw = concatUint8Arrays(this.pendingChunks);
+      this.pendingChunks = [];
+      this.pendingBytes = 0;
+
+      const smoothed = applySoftEdgesInt16(raw, this.sampleRate, 3);
+      const wavBytes = wrapPcmInWavBytes([smoothed], this.sampleRate);
+      const durationMs = Math.max(
+        50,
+        Math.round((smoothed.length / (this.sampleRate * 2)) * 1000)
+      );
+      const nextSlotIdx: 0 | 1 = this.activeSlot.slot === 0 ? 1 : 0;
+      const gen = this.generation;
+      this.loadingStandby = true;
+
+      void writeWavSegmentAsync(wavBytes)
+        .then(({ uri, cleanup }) => {
+          if (this.destroyed || this.generation !== gen) {
+            cleanup();
+            return;
+          }
+          this.loadingStandby = false;
+          try {
+            this.players[nextSlotIdx].replace({ uri });
+            this.standbySlot = { slot: nextSlotIdx, durationMs, cleanup };
+            if (this.waitingForStandby) {
+              this.handoffToStandby();
+            }
+          } catch (err) {
+            cleanup();
+            this.callbacks.onError(
+              err instanceof Error ? err.message : 'Failed to preload audio.'
+            );
+          }
+        })
+        .catch((err) => {
+          if (this.generation !== gen) return;
+          this.loadingStandby = false;
+          this.callbacks.onError(
+            err instanceof Error ? err.message : 'Failed to write audio buffer.'
+          );
+        });
+    }
+  }
+
+  private scheduleEarlyHandoff(durationMs: number): void {
+    this.clearHandoffTimer();
+    const leadMs = Math.min(40, Math.floor(durationMs * 0.15));
+    const delay = Math.max(20, durationMs - leadMs);
+    const gen = this.generation;
+    const expectedSlot = this.activeSlot;
+
+    this.handoffTimer = setTimeout(() => {
+      if (this.destroyed || this.generation !== gen) return;
+      if (this.standbySlot !== null) {
+        this.handoffToStandby();
+      }
+    }, delay);
+
+    // Safety guard if native didJustFinish event is missed on the final segment
+    this.finishGuardTimer = setTimeout(() => {
+      if (
+        this.destroyed ||
+        this.generation !== gen ||
+        this.activeSlot !== expectedSlot
+      ) {
+        return;
+      }
+      if (this.standbySlot !== null) {
+        this.handoffToStandby();
+      } else if (
+        this.turnComplete &&
+        !this.loadingStandby &&
+        this.pendingBytes === 0 &&
+        expectedSlot &&
+        !this.players[expectedSlot.slot].playing
+      ) {
+        this.completeTurnPlayback();
+      }
+    }, durationMs + 500);
+  }
+
+  private handoffToStandby(): void {
+    if (!this.standbySlot) return;
+
+    this.clearHandoffTimer();
+    const now = Date.now();
+    const prev = this.activeSlot;
+    const next = this.standbySlot;
+    const gapMs =
+      this.activeExpectedEndMs > 0 ? now - this.activeExpectedEndMs : 0;
+
+    this.standbySlot = null;
+    this.waitingForStandby = false;
+    this.activeSlot = next;
+    this.segmentsStarted += 1;
+    this.activeExpectedEndMs = now + next.durationMs;
+
+    try {
+      this.players[next.slot].play();
+      this.callbacks.onSegmentHandoff?.(
+        gapMs,
+        this.segmentsStarted,
+        next.durationMs
+      );
+      this.scheduleEarlyHandoff(next.durationMs);
+    } catch (err) {
+      this.callbacks.onError(
+        err instanceof Error ? err.message : 'Audio playback handoff failed.'
+      );
+    }
+
+    if (prev) {
+      // Allow the final ~30ms soft fade-out tail to finish cleanly before deleting temp file
+      this.scheduleCleanup(prev.cleanup, 160);
+    }
+
+    // Immediately start pre-loading the next standby segment if more PCM arrived
+    this.tryAdvance();
+  }
+
+  private handleStatusUpdate(slotIdx: 0 | 1, status: AudioStatus): void {
+    if (this.destroyed) return;
+    if (!this.activeSlot || this.activeSlot.slot !== slotIdx) return;
+
+    if (status.error) {
+      this.callbacks.onError(`Playback error: ${status.error}`);
+      return;
+    }
+
+    // Trigger early handoff from live playback progress too (whichever fires first: timer or status)
+    const remainingSec =
+      status.duration > 0 ? status.duration - status.currentTime : 999;
+    if (
+      status.playing &&
+      remainingSec <= 0.045 &&
+      this.standbySlot !== null
+    ) {
+      this.handoffToStandby();
+      return;
+    }
+
+    if (status.didJustFinish) {
+      this.clearHandoffTimer();
+      if (this.standbySlot !== null) {
+        this.handoffToStandby();
+        return;
+      }
+
+      if (this.pendingBytes > 0) {
+        this.waitingForStandby = true;
+        this.tryAdvance();
+        return;
+      }
+
+      if (this.loadingStandby) {
+        this.waitingForStandby = true;
+        return;
+      }
+
+      if (this.turnComplete) {
+        this.completeTurnPlayback();
+      } else {
+        this.waitingForStandby = true;
+      }
+    }
+  }
 }

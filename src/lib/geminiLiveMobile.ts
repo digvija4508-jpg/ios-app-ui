@@ -242,6 +242,7 @@ export class GeminiLiveStreamingClient {
     languageCode: string,
     callbacks: GeminiLiveStreamCallbacks
   ): Promise<void> {
+    const connectStartMs = Date.now();
     const trimmedKey = apiKey.trim();
     const selectedLang = languageCode.trim() || DEFAULT_VOICE_LANGUAGE;
     const explicitLangCode =
@@ -257,6 +258,9 @@ export class GeminiLiveStreamingClient {
 
     try {
       await this.openWithOptions(trimmedKey, LIVE_MODEL, explicitLangCode);
+      console.log(
+        `[VoiceTiming] Connected model=${LIVE_MODEL} in ${Date.now() - connectStartMs}ms (persistent session)`
+      );
     } catch (primaryErr) {
       if (this.intentionallyClosed) return;
       const msg =
@@ -268,6 +272,9 @@ export class GeminiLiveStreamingClient {
           msg.includes('1007'))
       ) {
         await this.openWithOptions(trimmedKey, LIVE_MODEL, '');
+        console.log(
+          `[VoiceTiming] Connected model=${LIVE_MODEL} (without languageCode) in ${Date.now() - connectStartMs}ms`
+        );
       } else if (
         msg.includes('not found') ||
         msg.includes('1008') ||
@@ -278,6 +285,9 @@ export class GeminiLiveStreamingClient {
           trimmedKey,
           FALLBACK_LIVE_MODEL,
           explicitLangCode
+        );
+        console.log(
+          `[VoiceTiming] Connected fallback model=${FALLBACK_LIVE_MODEL} in ${Date.now() - connectStartMs}ms`
         );
       } else {
         throw primaryErr;
